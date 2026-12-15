@@ -29,6 +29,15 @@ MOVIES_URL = os.environ.get(
     "MOVIES_M3U_URL",
     "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Movies_VOD_fixed.m3u",
 )
+ANIME_URLS = [
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part01.m3u",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part03.m3u",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part04.m3u",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part05.m3u",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part06.m3u",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part07.m3u",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part08.m3u",
+]
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8080"))
 REFRESH_INTERVAL = int(os.environ.get("REFRESH_INTERVAL", "3600"))
@@ -38,18 +47,23 @@ CACHE_PATH = os.environ.get("CACHE_PATH", os.path.join(BASE_DIR, "playlist_cache
 MOVIES_CACHE_PATH = os.environ.get(
     "MOVIES_CACHE_PATH", os.path.join(BASE_DIR, "movies_cache.m3u")
 )
+ANIME_CACHE_PATH = os.environ.get(
+    "ANIME_CACHE_PATH", os.path.join(BASE_DIR, "anime_cache.m3u")
+)
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_CACHE_PATH = os.environ.get(
     "TMDB_CACHE_PATH", os.path.join(BASE_DIR, "tmdb_cache.json")
 )
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
-ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.2.0"
+ADDON_NAME = "Series, Movies & Anime VOD (M3U)"
+ADDON_VERSION = "1.3.0"
 ID_PREFIX = "m3u_"
 
 RE_GROUP = re.compile(r'group-title="([^"]*)"')
 RE_LOGO = re.compile(r'tvg-logo="([^"]*)"')
+RE_TVG_SEASON = re.compile(r'tvg-season="(\d+)"')
+RE_TVG_EPISODE = re.compile(r'tvg-episode="(\d+)"')
 RE_YEAR = re.compile(r"\((\d{4})\)")
 RE_SEASON_EP = re.compile(
     r"(?:Season|S)\s*(\d+)\s*(?:EP|Episode|E)?\s*(\d+)", re.IGNORECASE
@@ -100,7 +114,7 @@ def parse_episode_info(ep_title: str, fallback_index: int) -> tuple[int, int, st
     return 1, fallback_index, title
 
 
-def parse_m3u(content: str) -> dict[str, Any]:
+def parse_m3u(content: str, is_anime: bool = False) -> dict[str, Any]:
     """Parse M3U text into indexed series, metas, and episode streams."""
     series_map: dict[str, dict[str, Any]] = {}
     series_order: list[str] = []
@@ -108,6 +122,8 @@ def parse_m3u(content: str) -> dict[str, Any]:
 
     current_extinf: str | None = None
     current_referrer: str | None = None
+    id_prefix = f"{ID_PREFIX}ani_" if is_anime else ID_PREFIX
+    stream_label = "Anime Series" if is_anime else "Series VOD"
 
     for raw_line in content.splitlines():
         line = raw_line.strip()
@@ -130,7 +146,8 @@ def parse_m3u(content: str) -> dict[str, Any]:
             poster = logo_m.group(1).strip() if logo_m else ""
             ep_title = current_extinf.rsplit(",", 1)[-1].strip() or "Episode"
 
-            series_id = make_series_id(raw_group)
+            digest = hashlib.sha1(raw_group.encode("utf-8")).hexdigest()[:12]
+            series_id = f"{id_prefix}{digest}"
             if series_id not in series_map:
                 clean_name = clean_series_title(raw_group)
                 series_map[series_id] = {
@@ -141,6 +158,7 @@ def parse_m3u(content: str) -> dict[str, Any]:
                     "poster": poster,
                     "posterShape": "poster",
                     "releaseInfo": extract_year(clean_name),
+                    "is_anime": is_anime,
                     "episodes": {},
                     "_fallback_counter": 1,
                 }
@@ -150,14 +168,21 @@ def parse_m3u(content: str) -> dict[str, Any]:
             if not series["poster"] and poster:
                 series["poster"] = poster
 
-            fallback_idx = series["_fallback_counter"]
-            season, episode_num, display_ep = parse_episode_info(ep_title, fallback_idx)
-            if (
-                not RE_SEASON_EP.search(ep_title)
-                and not RE_THAI_EP.search(ep_title)
-                and not RE_EP_ONLY.search(ep_title)
-            ):
-                series["_fallback_counter"] += 1
+            tvg_s = RE_TVG_SEASON.search(current_extinf)
+            tvg_e = RE_TVG_EPISODE.search(current_extinf)
+            if tvg_s and tvg_e:
+                season = int(tvg_s.group(1))
+                episode_num = int(tvg_e.group(1))
+                display_ep = ep_title
+            else:
+                fallback_idx = series["_fallback_counter"]
+                season, episode_num, display_ep = parse_episode_info(ep_title, fallback_idx)
+                if (
+                    not RE_SEASON_EP.search(ep_title)
+                    and not RE_THAI_EP.search(ep_title)
+                    and not RE_EP_ONLY.search(ep_title)
+                ):
+                    series["_fallback_counter"] += 1
 
             video_id = f"{series_id}:{season}:{episode_num}"
             if video_id not in series["episodes"]:
@@ -170,7 +195,7 @@ def parse_m3u(content: str) -> dict[str, Any]:
                 }
 
             stream_obj: dict[str, Any] = {
-                "name": "Series VOD",
+                "name": stream_label,
                 "title": f"{series['name']} - {display_ep}",
                 "url": url,
             }
@@ -340,10 +365,13 @@ class PlaylistStore:
         self._data: dict[str, Any] = {
             "metas": [],
             "metas_az": [],
+            "anime_az": [],
             "meta_details": {},
             "streams": {},
             "series_count": 0,
             "episode_count": 0,
+            "anime_count": 0,
+            "anime_episode_count": 0,
             "movies_newest": [],
             "movies_az": [],
             "movie_details": {},
@@ -354,11 +382,11 @@ class PlaylistStore:
         self._last_error: str | None = None
 
     def load_initial(self) -> None:
-        """Load from local caches first if present, then refresh from remote."""
+        """Load from local caches first if present."""
         if os.path.exists(CACHE_PATH):
             try:
                 with open(CACHE_PATH, "r", encoding="utf-8", errors="replace") as f:
-                    parsed = parse_m3u(f.read())
+                    parsed = parse_m3u(f.read(), is_anime=False)
                 with self._lock:
                     self._data.update(parsed)
                     self._last_updated = os.path.getmtime(CACHE_PATH)
@@ -368,6 +396,23 @@ class PlaylistStore:
                 )
             except Exception as exc:
                 print(f"[Cache] Failed to load series cache: {exc}")
+
+        if os.path.exists(ANIME_CACHE_PATH):
+            try:
+                with open(ANIME_CACHE_PATH, "r", encoding="utf-8", errors="replace") as f:
+                    parsed_ani = parse_m3u(f.read(), is_anime=True)
+                with self._lock:
+                    self._data["anime_az"] = parsed_ani["metas_az"]
+                    self._data["anime_count"] = parsed_ani["series_count"]
+                    self._data["anime_episode_count"] = parsed_ani["episode_count"]
+                    self._data["meta_details"].update(parsed_ani["meta_details"])
+                    self._data["streams"].update(parsed_ani["streams"])
+                print(
+                    f"[Cache] Loaded {parsed_ani['series_count']} anime series, "
+                    f"{parsed_ani['episode_count']} episodes from cache."
+                )
+            except Exception as exc:
+                print(f"[Cache] Failed to load anime cache: {exc}")
 
         if os.path.exists(MOVIES_CACHE_PATH):
             try:
@@ -379,26 +424,39 @@ class PlaylistStore:
             except Exception as exc:
                 print(f"[Cache] Failed to load movies cache: {exc}")
 
-        self.refresh()
-
     def _fetch_text(self, url: str) -> str:
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "Nuvio-M3U-Addon/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             return resp.read().decode("utf-8", errors="replace")
 
     def refresh(self) -> None:
-        """Download Series and Movies M3U playlists and update the in-memory index."""
+        """Download Series, Anime, and Movies M3U playlists and update index."""
         try:
             raw_series = self._fetch_text(PLAYLIST_URL)
-            parsed_series = parse_m3u(raw_series)
+            parsed_series = parse_m3u(raw_series, is_anime=False)
             try:
                 with open(CACHE_PATH, "w", encoding="utf-8") as f:
                     f.write(raw_series)
             except OSError as cache_err:
                 print(f"[Cache] Warning: could not write series cache: {cache_err}")
+
+            anime_chunks: list[str] = []
+            for a_url in ANIME_URLS:
+                try:
+                    anime_chunks.append(self._fetch_text(a_url))
+                except Exception as a_err:
+                    print(f"[Refresh] Warning: failed to fetch anime {a_url}: {a_err}")
+            raw_anime = "\n".join(anime_chunks)
+            parsed_anime = parse_m3u(raw_anime, is_anime=True) if raw_anime else None
+            if raw_anime:
+                try:
+                    with open(ANIME_CACHE_PATH, "w", encoding="utf-8") as f:
+                        f.write(raw_anime)
+                except OSError as cache_err:
+                    print(f"[Cache] Warning: could not write anime cache: {cache_err}")
 
             raw_movies = self._fetch_text(MOVIES_URL)
             parsed_movies = parse_movies_m3u(raw_movies)
@@ -410,12 +468,18 @@ class PlaylistStore:
 
             with self._lock:
                 self._data.update(parsed_series)
+                if parsed_anime:
+                    self._data["anime_az"] = parsed_anime["metas_az"]
+                    self._data["anime_count"] = parsed_anime["series_count"]
+                    self._data["anime_episode_count"] = parsed_anime["episode_count"]
+                    self._data["meta_details"].update(parsed_anime["meta_details"])
+                    self._data["streams"].update(parsed_anime["streams"])
                 self._data.update(parsed_movies)
                 self._last_updated = time.time()
                 self._last_error = None
             print(
-                f"[Refresh] Loaded {parsed_series['series_count']} series "
-                f"({parsed_series['episode_count']} eps) and "
+                f"[Refresh] Loaded {parsed_series['series_count']} series, "
+                f"{self._data['anime_count']} anime, "
                 f"{parsed_movies['movie_count']} movies from remote."
             )
         except Exception as exc:
@@ -424,9 +488,10 @@ class PlaylistStore:
             print(f"[Refresh] Error updating playlists: {exc}")
 
     def start_background_refresh(self) -> None:
-        """Periodically refresh the playlist in a daemon thread."""
+        """Refresh immediately in background and then periodically."""
 
         def _loop() -> None:
+            self.refresh()
             while True:
                 time.sleep(REFRESH_INTERVAL)
                 self.refresh()
@@ -445,11 +510,20 @@ class PlaylistStore:
         with self._lock:
             if media_type == "movie":
                 key = "movies_az" if catalog_id == "m3u_movies_az" else "movies_newest"
+                metas = self._data.get(key, [])
+            elif catalog_id == "m3u_anime_all":
+                metas = self._data.get("anime_az", [])
+            elif search and catalog_id == "m3u_series_all":
+                # Search across both regular Series VOD and Anime Series
+                metas = self._data.get("metas", []) + self._data.get("anime_az", [])
             else:
                 key = "metas_az" if catalog_id == "m3u_series_az" else "metas"
-            metas = self._data.get(key, [])
+                metas = self._data.get(key, [])
+
             if genre:
-                if genre in ("2024", "2023", "2022", "2021", "2020"):
+                if genre == "อนิเมะ (Anime)":
+                    metas = self._data.get("anime_az", [])
+                elif genre in ("2024", "2023", "2022", "2021", "2020"):
                     metas = [m for m in metas if m.get("releaseInfo") == genre]
                 elif genre == "ก่อนปี 2020":
                     metas = [
@@ -483,6 +557,8 @@ class PlaylistStore:
             return {
                 "series_count": self._data["series_count"],
                 "episode_count": self._data["episode_count"],
+                "anime_count": self._data["anime_count"],
+                "anime_episode_count": self._data["anime_episode_count"],
                 "movie_count": self._data["movie_count"],
                 "last_updated": self._last_updated,
                 "last_error": self._last_error,
@@ -657,7 +733,22 @@ STORE = PlaylistStore()
 
 
 def build_manifest() -> dict[str, Any]:
-    genre_extra = {
+    series_genre_extra = {
+        "name": "genre",
+        "isRequired": False,
+        "options": [
+            "อนิเมะ (Anime)",
+            "2024",
+            "2023",
+            "2022",
+            "2021",
+            "2020",
+            "ก่อนปี 2020",
+            "พากย์ไทย",
+            "ซับไทย",
+        ],
+    }
+    movie_genre_extra = {
         "name": "genre",
         "isRequired": False,
         "options": [
@@ -671,8 +762,13 @@ def build_manifest() -> dict[str, Any]:
             "ซับไทย",
         ],
     }
-    common_extras = [
-        genre_extra,
+    series_extras = [
+        series_genre_extra,
+        {"name": "search", "isRequired": False},
+        {"name": "skip", "isRequired": False},
+    ]
+    movie_extras = [
+        movie_genre_extra,
         {"name": "search", "isRequired": False},
         {"name": "skip", "isRequired": False},
     ]
@@ -680,7 +776,7 @@ def build_manifest() -> dict[str, Any]:
         "id": ADDON_ID,
         "version": ADDON_VERSION,
         "name": ADDON_NAME,
-        "description": "ซีรีส์และภาพยนตร์ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
+        "description": "ซีรีส์ ภาพยนตร์ และอนิเมะ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
         "resources": [
             "catalog",
             {"name": "meta", "types": ["series", "movie"], "idPrefixes": [ID_PREFIX]},
@@ -693,25 +789,34 @@ def build_manifest() -> dict[str, Any]:
                 "type": "series",
                 "id": "m3u_series_all",
                 "name": "Series VOD (มาใหม่ล่าสุด)",
-                "extra": common_extras,
+                "extra": series_extras,
             },
             {
                 "type": "series",
                 "id": "m3u_series_az",
                 "name": "Series VOD (เรียง A-Z / ก-ฮ)",
-                "extra": common_extras,
+                "extra": series_extras,
+            },
+            {
+                "type": "series",
+                "id": "m3u_anime_all",
+                "name": "Anime Series (อนิเมะ)",
+                "extra": [
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
             },
             {
                 "type": "movie",
                 "id": "m3u_movies_all",
                 "name": "Movies VOD (มาใหม่ล่าสุด)",
-                "extra": common_extras,
+                "extra": movie_extras,
             },
             {
                 "type": "movie",
                 "id": "m3u_movies_az",
                 "name": "Movies VOD (เรียง A-Z / ก-ฮ)",
-                "extra": common_extras,
+                "extra": movie_extras,
             },
         ],
     }
@@ -795,7 +900,7 @@ class AddonHandler(BaseHTTPRequestHandler):
   <div class="card">
     <h1>{ADDON_NAME} v{ADDON_VERSION}</h1>
     <p>พร้อมใช้งานสำหรับ <strong>Nuvio</strong> และ <strong>Stremio</strong></p>
-    <p>จำนวนซีรีส์: <strong>{stats['series_count']:,}</strong> เรื่อง ({stats['episode_count']:,} ตอน) | ภาพยนตร์: <strong>{stats['movie_count']:,}</strong> เรื่อง</p>
+    <p>ซีรีส์: <strong>{stats['series_count']:,}</strong> ({stats['episode_count']:,} ตอน) | อนิเมะ: <strong>{stats['anime_count']:,}</strong> ({stats['anime_episode_count']:,} ตอน) | ภาพยนตร์: <strong>{stats['movie_count']:,}</strong></p>
     <p>คัดลอกลิงก์ Manifest ด้านล่างไปวางใน Nuvio (Settings → Addons → Add Addon):</p>
     <code>{manifest_url}</code>
     <a class="btn" href="stremio://{host_header}/manifest.json">ติดตั้งใน Stremio / Nuvio</a>
