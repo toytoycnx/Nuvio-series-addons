@@ -12,10 +12,12 @@ import hashlib
 import json
 import os
 import re
+import struct
 import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -29,6 +31,10 @@ REFRESH_INTERVAL = int(os.environ.get("REFRESH_INTERVAL", "3600"))
 PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "100"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_PATH = os.environ.get("CACHE_PATH", os.path.join(BASE_DIR, "playlist_cache.m3u"))
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+TMDB_CACHE_PATH = os.environ.get(
+    "TMDB_CACHE_PATH", os.path.join(BASE_DIR, "tmdb_cache.json")
+)
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series VOD (M3U)"
@@ -313,6 +319,123 @@ class PlaylistStore:
             }
 
 
+def make_fallback_png(width: int = 200, height: int = 300) -> bytes:
+    """Generate a lightweight solid dark-slate PNG placeholder."""
+    row = b"\x00" + (b"\x1e\x29\x3b" * width)
+    raw = row * height
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, 6))
+        + chunk(b"IEND", b"")
+    )
+
+
+FALLBACK_PNG = make_fallback_png()
+_TMDB_LOCK = threading.RLock()
+_TMDB_CACHE: dict[str, str | None] = {}
+if os.path.exists(TMDB_CACHE_PATH):
+    try:
+        with open(TMDB_CACHE_PATH, "r", encoding="utf-8") as _f:
+            _TMDB_CACHE.update(json.load(_f))
+    except Exception:
+        pass
+
+
+def clean_tmdb_query(title: str) -> str:
+    """Extract clean series name for TMDB search."""
+    q = re.sub(r"\(\d{4}\)", "", title)
+    q = re.sub(r"(?:Season|S)\s*\d+", "", q, flags=re.IGNORECASE)
+    q = re.sub(r"(?:พากย์ไทย|ซับไทย|บรรยายไทย)", "", q)
+    # If there is a ' - ' or ' – ' separating English and Thai titles, prefer the first part
+    for sep in (" – ", " - "):
+        if sep in q:
+            left = q.split(sep, 1)[0].strip()
+            if len(left) >= 2:
+                q = left
+                break
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def lookup_tmdb_poster(series_id: str, title: str, year: str | None) -> str | None:
+    """Look up series poster on TMDB with in-memory + disk caching."""
+    if not TMDB_API_KEY:
+        return None
+    with _TMDB_LOCK:
+        if series_id in _TMDB_CACHE:
+            return _TMDB_CACHE[series_id]
+
+    query = clean_tmdb_query(title)
+    poster_url: str | None = None
+    if query:
+        params: dict[str, str] = {"query": query, "language": "th-TH"}
+        if year:
+            params["first_air_date_year"] = year
+        headers = {"User-Agent": "Nuvio-M3U-Addon/1.0"}
+        if TMDB_API_KEY.startswith("eyJ"):
+            headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
+        else:
+            params["api_key"] = TMDB_API_KEY
+
+        url = f"https://api.themoviedb.org/3/search/tv?{urllib.parse.urlencode(params)}"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            results = data.get("results") or []
+            if not results and year:
+                # Retry without year constraint
+                params.pop("first_air_date_year", None)
+                url2 = f"https://api.themoviedb.org/3/search/tv?{urllib.parse.urlencode(params)}"
+                req2 = urllib.request.Request(url2, headers=headers)
+                with urllib.request.urlopen(req2, timeout=6) as resp2:
+                    results = json.loads(resp2.read().decode("utf-8")).get("results") or []
+            for item in results:
+                if item.get("poster_path"):
+                    poster_url = f"https://image.tmdb.org/t/p/w500{item['poster_path']}"
+                    break
+        except Exception:
+            poster_url = None
+
+    with _TMDB_LOCK:
+        _TMDB_CACHE[series_id] = poster_url
+        try:
+            with open(TMDB_CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(_TMDB_CACHE, f, ensure_ascii=False)
+        except OSError:
+            pass
+    return poster_url
+
+
+def fetch_original_poster(poster_url: str) -> tuple[bytes, str] | None:
+    """Fetch original tvg-logo with Referer header to bypass hotlink blocks."""
+    if not poster_url:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(poster_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}/"
+        req = urllib.request.Request(
+            poster_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
+                "Referer": origin,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            ctype = resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+            if not ctype.startswith("image/"):
+                return None
+            return resp.read(), ctype
+    except Exception:
+        return None
+
+
 STORE = PlaylistStore()
 
 
@@ -359,6 +482,11 @@ class AddonHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         print(f"[HTTP] {self.address_string()} - {format % args}")
 
+    def _base_url(self) -> str:
+        proto = self.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip()
+        host_header = self.headers.get("Host", f"{HOST}:{PORT}")
+        return f"{proto}://{host_header}"
+
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
@@ -396,8 +524,9 @@ class AddonHandler(BaseHTTPRequestHandler):
 
         if path == "/" or path == "":
             stats = STORE.stats()
+            base_url = self._base_url()
             host_header = self.headers.get("Host", f"{HOST}:{PORT}")
-            manifest_url = f"http://{host_header}/manifest.json"
+            manifest_url = f"{base_url}/manifest.json"
             html = f"""<!doctype html>
 <html lang="th">
 <head>
@@ -433,6 +562,47 @@ class AddonHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **STORE.stats()})
             return
 
+        if path.startswith("/poster/"):
+            sid = urllib.parse.unquote(path[len("/poster/") :])
+            if sid.endswith(".jpg"):
+                sid = sid[:-4]
+            meta = STORE.get_meta(sid)
+            if meta is None:
+                self.send_response(404)
+                self._send_cors_headers()
+                self.end_headers()
+                return
+
+            tmdb_url = lookup_tmdb_poster(sid, meta["name"], meta.get("releaseInfo"))
+            if tmdb_url:
+                self.send_response(302)
+                self._send_cors_headers()
+                self.send_header("Location", tmdb_url)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                return
+
+            orig = fetch_original_poster(meta.get("poster", ""))
+            if orig is not None:
+                img_bytes, ctype = orig
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(img_bytes)
+                return
+
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(FALLBACK_PNG)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(FALLBACK_PNG)
+            return
+
         # Catalog: /catalog/series/<id>.json or /catalog/series/<id>/<extra>.json
         if path.startswith("/catalog/"):
             parts = [p for p in path.split("/") if p]
@@ -454,7 +624,12 @@ class AddonHandler(BaseHTTPRequestHandler):
             except ValueError:
                 skip = 0
 
-            self._send_json({"metas": STORE.get_catalog(search=search, skip=skip)})
+            base_url = self._base_url()
+            items = [
+                {**m, "poster": f"{base_url}/poster/{m['id']}.jpg"}
+                for m in STORE.get_catalog(search=search, skip=skip)
+            ]
+            self._send_json({"metas": items})
             return
 
         # Meta: /meta/series/<id>.json
@@ -466,7 +641,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                     item_id = item_id[:-5]
                 meta = STORE.get_meta(item_id)
                 if meta is not None:
-                    self._send_json({"meta": meta})
+                    base_url = self._base_url()
+                    poster_url = f"{base_url}/poster/{item_id}.jpg"
+                    enriched = {**meta, "poster": poster_url, "background": poster_url}
+                    self._send_json({"meta": enriched})
                     return
             self._send_json({"meta": None}, status=404)
             return
