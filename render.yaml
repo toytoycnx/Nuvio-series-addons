@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: nuvio-series-vod-addon
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: HOST=0.0.0.0 python3 addon.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
