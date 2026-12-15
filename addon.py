@@ -25,20 +25,27 @@ PLAYLIST_URL = os.environ.get(
     "M3U_URL",
     "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Series_VOD_CLEAN.m3u",
 )
+MOVIES_URL = os.environ.get(
+    "MOVIES_M3U_URL",
+    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Movies_VOD_fixed.m3u",
+)
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8080"))
 REFRESH_INTERVAL = int(os.environ.get("REFRESH_INTERVAL", "3600"))
 PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "100"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_PATH = os.environ.get("CACHE_PATH", os.path.join(BASE_DIR, "playlist_cache.m3u"))
+MOVIES_CACHE_PATH = os.environ.get(
+    "MOVIES_CACHE_PATH", os.path.join(BASE_DIR, "movies_cache.m3u")
+)
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_CACHE_PATH = os.environ.get(
     "TMDB_CACHE_PATH", os.path.join(BASE_DIR, "tmdb_cache.json")
 )
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
-ADDON_NAME = "Series VOD (M3U)"
-ADDON_VERSION = "1.1.0"
+ADDON_NAME = "Series & Movies VOD (M3U)"
+ADDON_VERSION = "1.2.0"
 ID_PREFIX = "m3u_"
 
 RE_GROUP = re.compile(r'group-title="([^"]*)"')
@@ -229,6 +236,102 @@ def parse_m3u(content: str) -> dict[str, Any]:
     }
 
 
+def parse_movies_m3u(content: str) -> dict[str, Any]:
+    """Parse Movies M3U text into indexed movie metas and streams."""
+    movies_map: dict[str, dict[str, Any]] = {}
+    movies_order: list[str] = []
+    streams_by_movie: dict[str, list[dict[str, Any]]] = {}
+
+    current_extinf: str | None = None
+    current_referrer: str | None = None
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if line.startswith("#EXTINF:"):
+            current_extinf = line
+            current_referrer = None
+        elif line.startswith("#EXTVLCOPT:http-referrer="):
+            current_referrer = line.split("=", 1)[1].strip()
+        elif line.startswith("#"):
+            continue
+        elif current_extinf is not None:
+            url = line
+            logo_m = RE_LOGO.search(current_extinf)
+            poster = logo_m.group(1).strip() if logo_m else ""
+            raw_title = current_extinf.rsplit(",", 1)[-1].strip() or "Untitled Movie"
+            clean_name = clean_series_title(raw_title)
+
+            digest = hashlib.sha1(f"movie:{clean_name}".encode("utf-8")).hexdigest()[:12]
+            movie_id = f"{ID_PREFIX}mov_{digest}"
+
+            if movie_id not in movies_map:
+                movies_map[movie_id] = {
+                    "id": movie_id,
+                    "type": "movie",
+                    "name": clean_name,
+                    "poster": poster,
+                    "posterShape": "poster",
+                    "releaseInfo": extract_year(clean_name),
+                }
+                movies_order.append(movie_id)
+            elif not movies_map[movie_id]["poster"] and poster:
+                movies_map[movie_id]["poster"] = poster
+
+            stream_obj: dict[str, Any] = {
+                "name": "Movies VOD",
+                "title": clean_name,
+                "url": url,
+            }
+            if current_referrer:
+                stream_obj["behaviorHints"] = {
+                    "notWebReady": True,
+                    "proxyHeaders": {
+                        "request": {
+                            "Referer": current_referrer,
+                        }
+                    },
+                }
+            streams_by_movie.setdefault(movie_id, []).append(stream_obj)
+            current_extinf = None
+            current_referrer = None
+
+    metas_preview: list[dict[str, Any]] = []
+    meta_details: dict[str, dict[str, Any]] = {}
+    for mid in movies_order:
+        m = movies_map[mid]
+        preview: dict[str, Any] = {
+            "id": m["id"],
+            "type": "movie",
+            "name": m["name"],
+            "poster": m["poster"],
+            "posterShape": "poster",
+        }
+        if m["releaseInfo"]:
+            preview["releaseInfo"] = m["releaseInfo"]
+        metas_preview.append(preview)
+        meta_details[mid] = {**preview, "background": m["poster"]}
+
+    metas_newest = sorted(
+        metas_preview,
+        key=lambda m: (
+            -(int(m["releaseInfo"]) if m.get("releaseInfo") else 0),
+            m["name"].lower(),
+        ),
+    )
+    metas_az = sorted(metas_preview, key=lambda m: m["name"].lower())
+
+    return {
+        "movies_newest": metas_newest,
+        "movies_az": metas_az,
+        "movie_details": meta_details,
+        "movie_streams": streams_by_movie,
+        "movie_count": len(metas_preview),
+    }
+
+
 class PlaylistStore:
     """Thread-safe store that fetches, caches, and serves parsed M3U data."""
 
@@ -241,57 +344,84 @@ class PlaylistStore:
             "streams": {},
             "series_count": 0,
             "episode_count": 0,
+            "movies_newest": [],
+            "movies_az": [],
+            "movie_details": {},
+            "movie_streams": {},
+            "movie_count": 0,
         }
         self._last_updated: float = 0.0
         self._last_error: str | None = None
 
     def load_initial(self) -> None:
-        """Load from local cache first if present, then refresh from remote."""
+        """Load from local caches first if present, then refresh from remote."""
         if os.path.exists(CACHE_PATH):
             try:
                 with open(CACHE_PATH, "r", encoding="utf-8", errors="replace") as f:
                     parsed = parse_m3u(f.read())
                 with self._lock:
-                    self._data = parsed
+                    self._data.update(parsed)
                     self._last_updated = os.path.getmtime(CACHE_PATH)
                 print(
                     f"[Cache] Loaded {parsed['series_count']} series, "
                     f"{parsed['episode_count']} episodes from cache."
                 )
             except Exception as exc:
-                print(f"[Cache] Failed to load cache: {exc}")
+                print(f"[Cache] Failed to load series cache: {exc}")
+
+        if os.path.exists(MOVIES_CACHE_PATH):
+            try:
+                with open(MOVIES_CACHE_PATH, "r", encoding="utf-8", errors="replace") as f:
+                    parsed_mov = parse_movies_m3u(f.read())
+                with self._lock:
+                    self._data.update(parsed_mov)
+                print(f"[Cache] Loaded {parsed_mov['movie_count']} movies from cache.")
+            except Exception as exc:
+                print(f"[Cache] Failed to load movies cache: {exc}")
 
         self.refresh()
 
-    def refresh(self) -> None:
-        """Download the M3U playlist and update the in-memory index."""
-        try:
-            req = urllib.request.Request(
-                PLAYLIST_URL,
-                headers={"User-Agent": "Nuvio-M3U-Addon/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+    def _fetch_text(self, url: str) -> str:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Nuvio-M3U-Addon/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read().decode("utf-8", errors="replace")
 
-            parsed = parse_m3u(raw)
+    def refresh(self) -> None:
+        """Download Series and Movies M3U playlists and update the in-memory index."""
+        try:
+            raw_series = self._fetch_text(PLAYLIST_URL)
+            parsed_series = parse_m3u(raw_series)
             try:
                 with open(CACHE_PATH, "w", encoding="utf-8") as f:
-                    f.write(raw)
+                    f.write(raw_series)
             except OSError as cache_err:
-                print(f"[Cache] Warning: could not write cache: {cache_err}")
+                print(f"[Cache] Warning: could not write series cache: {cache_err}")
+
+            raw_movies = self._fetch_text(MOVIES_URL)
+            parsed_movies = parse_movies_m3u(raw_movies)
+            try:
+                with open(MOVIES_CACHE_PATH, "w", encoding="utf-8") as f:
+                    f.write(raw_movies)
+            except OSError as cache_err:
+                print(f"[Cache] Warning: could not write movies cache: {cache_err}")
 
             with self._lock:
-                self._data = parsed
+                self._data.update(parsed_series)
+                self._data.update(parsed_movies)
                 self._last_updated = time.time()
                 self._last_error = None
             print(
-                f"[Refresh] Loaded {parsed['series_count']} series, "
-                f"{parsed['episode_count']} episodes from remote."
+                f"[Refresh] Loaded {parsed_series['series_count']} series "
+                f"({parsed_series['episode_count']} eps) and "
+                f"{parsed_movies['movie_count']} movies from remote."
             )
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)
-            print(f"[Refresh] Error updating playlist: {exc}")
+            print(f"[Refresh] Error updating playlists: {exc}")
 
     def start_background_refresh(self) -> None:
         """Periodically refresh the playlist in a daemon thread."""
@@ -306,14 +436,18 @@ class PlaylistStore:
 
     def get_catalog(
         self,
+        media_type: str = "series",
         catalog_id: str = "m3u_series_all",
         search: str | None = None,
         genre: str | None = None,
         skip: int = 0,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            key = "metas_az" if catalog_id == "m3u_series_az" else "metas"
-            metas = self._data.get(key, self._data["metas"])
+            if media_type == "movie":
+                key = "movies_az" if catalog_id == "m3u_movies_az" else "movies_newest"
+            else:
+                key = "metas_az" if catalog_id == "m3u_series_az" else "metas"
+            metas = self._data.get(key, [])
             if genre:
                 if genre in ("2024", "2023", "2022", "2021", "2020"):
                     metas = [m for m in metas if m.get("releaseInfo") == genre]
@@ -330,12 +464,18 @@ class PlaylistStore:
                 metas = [m for m in metas if q in m["name"].lower()]
             return metas[skip : skip + PAGE_SIZE]
 
-    def get_meta(self, item_id: str) -> dict[str, Any] | None:
+    def get_meta(self, item_id: str, media_type: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            return self._data["meta_details"].get(item_id)
+            if media_type == "movie":
+                return self._data["movie_details"].get(item_id)
+            if media_type == "series":
+                return self._data["meta_details"].get(item_id)
+            return self._data["meta_details"].get(item_id) or self._data["movie_details"].get(item_id)
 
-    def get_streams(self, video_id: str) -> list[dict[str, Any]]:
+    def get_streams(self, video_id: str, media_type: str = "series") -> list[dict[str, Any]]:
         with self._lock:
+            if media_type == "movie":
+                return self._data["movie_streams"].get(video_id, [])
             return self._data["streams"].get(video_id, [])
 
     def stats(self) -> dict[str, Any]:
@@ -343,6 +483,7 @@ class PlaylistStore:
             return {
                 "series_count": self._data["series_count"],
                 "episode_count": self._data["episode_count"],
+                "movie_count": self._data["movie_count"],
                 "last_updated": self._last_updated,
                 "last_error": self._last_error,
             }
@@ -465,9 +606,11 @@ def fetch_original_poster(poster_url: str) -> tuple[bytes, str] | None:
         return None
 
 
-def lookup_free_poster(series_id: str, title: str) -> str | None:
+def lookup_free_poster(
+    series_id: str, title: str, media_type: str = "series"
+) -> str | None:
     """Look up poster via public Cinemeta and TVMaze APIs (no API key required)."""
-    cache_key = f"free:{series_id}"
+    cache_key = f"free:{media_type}:{series_id}"
     with _TMDB_LOCK:
         if cache_key in _TMDB_CACHE:
             return _TMDB_CACHE[cache_key]
@@ -476,8 +619,9 @@ def lookup_free_poster(series_id: str, title: str) -> str | None:
     poster_url: str | None = None
     if query:
         # 1) Cinemeta (Stremio public metadata)
+        c_type = "movie" if media_type == "movie" else "series"
         try:
-            u1 = f"https://v3-cinemeta.strem.io/catalog/series/top/search={urllib.parse.quote(query)}.json"
+            u1 = f"https://v3-cinemeta.strem.io/catalog/{c_type}/top/search={urllib.parse.quote(query)}.json"
             req = urllib.request.Request(u1, headers={"User-Agent": "Nuvio-M3U-Addon/1.0"})
             with urllib.request.urlopen(req, timeout=5) as resp:
                 metas = json.loads(resp.read().decode("utf-8")).get("metas") or []
@@ -486,8 +630,8 @@ def lookup_free_poster(series_id: str, title: str) -> str | None:
         except Exception:
             poster_url = None
 
-        # 2) TVMaze fallback
-        if not poster_url:
+        # 2) TVMaze fallback (series only)
+        if not poster_url and media_type != "movie":
             try:
                 u2 = f"https://api.tvmaze.com/search/shows?q={urllib.parse.quote(query)}"
                 req2 = urllib.request.Request(u2, headers={"User-Agent": "Nuvio-M3U-Addon/1.0"})
@@ -513,64 +657,61 @@ STORE = PlaylistStore()
 
 
 def build_manifest() -> dict[str, Any]:
+    genre_extra = {
+        "name": "genre",
+        "isRequired": False,
+        "options": [
+            "2024",
+            "2023",
+            "2022",
+            "2021",
+            "2020",
+            "ก่อนปี 2020",
+            "พากย์ไทย",
+            "ซับไทย",
+        ],
+    }
+    common_extras = [
+        genre_extra,
+        {"name": "search", "isRequired": False},
+        {"name": "skip", "isRequired": False},
+    ]
     return {
         "id": ADDON_ID,
         "version": ADDON_VERSION,
         "name": ADDON_NAME,
-        "description": "ซีรีส์ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
+        "description": "ซีรีส์และภาพยนตร์ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
         "resources": [
             "catalog",
-            {"name": "meta", "types": ["series"], "idPrefixes": [ID_PREFIX]},
-            {"name": "stream", "types": ["series"], "idPrefixes": [ID_PREFIX]},
+            {"name": "meta", "types": ["series", "movie"], "idPrefixes": [ID_PREFIX]},
+            {"name": "stream", "types": ["series", "movie"], "idPrefixes": [ID_PREFIX]},
         ],
-        "types": ["series"],
+        "types": ["series", "movie"],
         "idPrefixes": [ID_PREFIX],
         "catalogs": [
             {
                 "type": "series",
                 "id": "m3u_series_all",
                 "name": "Series VOD (มาใหม่ล่าสุด)",
-                "extra": [
-                    {
-                        "name": "genre",
-                        "isRequired": False,
-                        "options": [
-                            "2024",
-                            "2023",
-                            "2022",
-                            "2021",
-                            "2020",
-                            "ก่อนปี 2020",
-                            "พากย์ไทย",
-                            "ซับไทย",
-                        ],
-                    },
-                    {"name": "search", "isRequired": False},
-                    {"name": "skip", "isRequired": False},
-                ],
+                "extra": common_extras,
             },
             {
                 "type": "series",
                 "id": "m3u_series_az",
                 "name": "Series VOD (เรียง A-Z / ก-ฮ)",
-                "extra": [
-                    {
-                        "name": "genre",
-                        "isRequired": False,
-                        "options": [
-                            "2024",
-                            "2023",
-                            "2022",
-                            "2021",
-                            "2020",
-                            "ก่อนปี 2020",
-                            "พากย์ไทย",
-                            "ซับไทย",
-                        ],
-                    },
-                    {"name": "search", "isRequired": False},
-                    {"name": "skip", "isRequired": False},
-                ],
+                "extra": common_extras,
+            },
+            {
+                "type": "movie",
+                "id": "m3u_movies_all",
+                "name": "Movies VOD (มาใหม่ล่าสุด)",
+                "extra": common_extras,
+            },
+            {
+                "type": "movie",
+                "id": "m3u_movies_az",
+                "name": "Movies VOD (เรียง A-Z / ก-ฮ)",
+                "extra": common_extras,
             },
         ],
     }
@@ -654,7 +795,7 @@ class AddonHandler(BaseHTTPRequestHandler):
   <div class="card">
     <h1>{ADDON_NAME} v{ADDON_VERSION}</h1>
     <p>พร้อมใช้งานสำหรับ <strong>Nuvio</strong> และ <strong>Stremio</strong></p>
-    <p>จำนวนซีรีส์: <strong>{stats['series_count']:,}</strong> เรื่อง | ตอนทั้งหมด: <strong>{stats['episode_count']:,}</strong> ตอน</p>
+    <p>จำนวนซีรีส์: <strong>{stats['series_count']:,}</strong> เรื่อง ({stats['episode_count']:,} ตอน) | ภาพยนตร์: <strong>{stats['movie_count']:,}</strong> เรื่อง</p>
     <p>คัดลอกลิงก์ Manifest ด้านล่างไปวางใน Nuvio (Settings → Addons → Add Addon):</p>
     <code>{manifest_url}</code>
     <a class="btn" href="stremio://{host_header}/manifest.json">ติดตั้งใน Stremio / Nuvio</a>
@@ -704,7 +845,7 @@ class AddonHandler(BaseHTTPRequestHandler):
                 self.wfile.write(img_bytes)
                 return
 
-            free_url = lookup_free_poster(sid, meta["name"])
+            free_url = lookup_free_poster(sid, meta["name"], meta.get("type", "series"))
             if free_url:
                 self.send_response(302)
                 self._send_cors_headers()
@@ -722,14 +863,14 @@ class AddonHandler(BaseHTTPRequestHandler):
             self.wfile.write(FALLBACK_PNG)
             return
 
-        # Catalog: /catalog/series/<id>.json or /catalog/series/<id>/<extra>.json
+        # Catalog: /catalog/<type>/<id>.json or /catalog/<type>/<id>/<extra>.json
         if path.startswith("/catalog/"):
             parts = [p for p in path.split("/") if p]
-            # parts: ['catalog', type, id(.json), optional extra.json]
-            if len(parts) < 3 or parts[1] != "series":
+            if len(parts) < 3 or parts[1] not in ("series", "movie"):
                 self._send_json({"metas": []})
                 return
 
+            media_type = parts[1]
             catalog_id = urllib.parse.unquote(parts[2])
             if catalog_id.endswith(".json"):
                 catalog_id = catalog_id[:-5]
@@ -752,20 +893,25 @@ class AddonHandler(BaseHTTPRequestHandler):
             items = [
                 {**m, "poster": f"{base_url}/poster/{m['id']}.jpg"}
                 for m in STORE.get_catalog(
-                    catalog_id=catalog_id, search=search, genre=genre, skip=skip
+                    media_type=media_type,
+                    catalog_id=catalog_id,
+                    search=search,
+                    genre=genre,
+                    skip=skip,
                 )
             ]
             self._send_json({"metas": items})
             return
 
-        # Meta: /meta/series/<id>.json
+        # Meta: /meta/<type>/<id>.json
         if path.startswith("/meta/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) >= 3 and parts[1] == "series":
+            if len(parts) >= 3 and parts[1] in ("series", "movie"):
+                media_type = parts[1]
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
                     item_id = item_id[:-5]
-                meta = STORE.get_meta(item_id)
+                meta = STORE.get_meta(item_id, media_type=media_type)
                 if meta is not None:
                     base_url = self._base_url()
                     poster_url = f"{base_url}/poster/{item_id}.jpg"
@@ -775,14 +921,15 @@ class AddonHandler(BaseHTTPRequestHandler):
             self._send_json({"meta": None}, status=404)
             return
 
-        # Stream: /stream/series/<video_id>.json
+        # Stream: /stream/<type>/<video_id>.json
         if path.startswith("/stream/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) >= 3 and parts[1] == "series":
+            if len(parts) >= 3 and parts[1] in ("series", "movie"):
+                media_type = parts[1]
                 video_id = urllib.parse.unquote(parts[2])
                 if video_id.endswith(".json"):
                     video_id = video_id[:-5]
-                self._send_json({"streams": STORE.get_streams(video_id)})
+                self._send_json({"streams": STORE.get_streams(video_id, media_type=media_type)})
                 return
             self._send_json({"streams": []})
             return
