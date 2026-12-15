@@ -29,15 +29,6 @@ MOVIES_URL = os.environ.get(
     "MOVIES_M3U_URL",
     "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Movies_VOD_fixed.m3u",
 )
-ANIME_URLS = [
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part01.m3u",
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part03.m3u",
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part04.m3u",
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part05.m3u",
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part06.m3u",
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part07.m3u",
-    "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Anime_series_part08.m3u",
-]
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8080"))
 REFRESH_INTERVAL = int(os.environ.get("REFRESH_INTERVAL", "3600"))
