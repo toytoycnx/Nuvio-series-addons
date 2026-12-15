@@ -38,7 +38,7 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series VOD (M3U)"
-ADDON_VERSION = "1.0.0"
+ADDON_VERSION = "1.1.0"
 ID_PREFIX = "m3u_"
 
 RE_GROUP = re.compile(r'group-title="([^"]*)"')
@@ -210,8 +210,18 @@ def parse_m3u(content: str) -> dict[str, Any]:
         }
         meta_details[sid] = detail
 
+    metas_newest = sorted(
+        metas_preview,
+        key=lambda m: (
+            -(int(m["releaseInfo"]) if m.get("releaseInfo") else 0),
+            m["name"].lower(),
+        ),
+    )
+    metas_az = sorted(metas_preview, key=lambda m: m["name"].lower())
+
     return {
-        "metas": metas_preview,
+        "metas": metas_newest,
+        "metas_az": metas_az,
         "meta_details": meta_details,
         "streams": streams_by_video,
         "series_count": len(metas_preview),
@@ -226,6 +236,7 @@ class PlaylistStore:
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {
             "metas": [],
+            "metas_az": [],
             "meta_details": {},
             "streams": {},
             "series_count": 0,
@@ -293,9 +304,27 @@ class PlaylistStore:
         t = threading.Thread(target=_loop, daemon=True)
         t.start()
 
-    def get_catalog(self, search: str | None, skip: int) -> list[dict[str, Any]]:
+    def get_catalog(
+        self,
+        catalog_id: str = "m3u_series_all",
+        search: str | None = None,
+        genre: str | None = None,
+        skip: int = 0,
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            metas = self._data["metas"]
+            key = "metas_az" if catalog_id == "m3u_series_az" else "metas"
+            metas = self._data.get(key, self._data["metas"])
+            if genre:
+                if genre in ("2024", "2023", "2022", "2021", "2020"):
+                    metas = [m for m in metas if m.get("releaseInfo") == genre]
+                elif genre == "ก่อนปี 2020":
+                    metas = [
+                        m
+                        for m in metas
+                        if m.get("releaseInfo") and int(m["releaseInfo"]) < 2020
+                    ]
+                elif genre in ("พากย์ไทย", "ซับไทย"):
+                    metas = [m for m in metas if genre in m["name"]]
             if search:
                 q = search.strip().lower()
                 metas = [m for m in metas if q in m["name"].lower()]
@@ -500,12 +529,49 @@ def build_manifest() -> dict[str, Any]:
             {
                 "type": "series",
                 "id": "m3u_series_all",
-                "name": "Series VOD",
+                "name": "Series VOD (มาใหม่ล่าสุด)",
                 "extra": [
+                    {
+                        "name": "genre",
+                        "isRequired": False,
+                        "options": [
+                            "2024",
+                            "2023",
+                            "2022",
+                            "2021",
+                            "2020",
+                            "ก่อนปี 2020",
+                            "พากย์ไทย",
+                            "ซับไทย",
+                        ],
+                    },
                     {"name": "search", "isRequired": False},
                     {"name": "skip", "isRequired": False},
                 ],
-            }
+            },
+            {
+                "type": "series",
+                "id": "m3u_series_az",
+                "name": "Series VOD (เรียง A-Z / ก-ฮ)",
+                "extra": [
+                    {
+                        "name": "genre",
+                        "isRequired": False,
+                        "options": [
+                            "2024",
+                            "2023",
+                            "2022",
+                            "2021",
+                            "2020",
+                            "ก่อนปี 2020",
+                            "พากย์ไทย",
+                            "ซับไทย",
+                        ],
+                    },
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
+            },
         ],
     }
 
@@ -664,6 +730,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                 self._send_json({"metas": []})
                 return
 
+            catalog_id = urllib.parse.unquote(parts[2])
+            if catalog_id.endswith(".json"):
+                catalog_id = catalog_id[:-5]
+
             extra: dict[str, str] = {}
             if len(parts) >= 4 and parts[3].endswith(".json"):
                 extra.update(parse_extra_segment(parts[3][:-5]))
@@ -672,6 +742,7 @@ class AddonHandler(BaseHTTPRequestHandler):
                     extra[k] = vals[0]
 
             search = extra.get("search")
+            genre = extra.get("genre")
             try:
                 skip = max(0, int(extra.get("skip", "0")))
             except ValueError:
@@ -680,7 +751,9 @@ class AddonHandler(BaseHTTPRequestHandler):
             base_url = self._base_url()
             items = [
                 {**m, "poster": f"{base_url}/poster/{m['id']}.jpg"}
-                for m in STORE.get_catalog(search=search, skip=skip)
+                for m in STORE.get_catalog(
+                    catalog_id=catalog_id, search=search, genre=genre, skip=skip
+                )
             ]
             self._send_json({"metas": items})
             return
