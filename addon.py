@@ -436,6 +436,50 @@ def fetch_original_poster(poster_url: str) -> tuple[bytes, str] | None:
         return None
 
 
+def lookup_free_poster(series_id: str, title: str) -> str | None:
+    """Look up poster via public Cinemeta and TVMaze APIs (no API key required)."""
+    cache_key = f"free:{series_id}"
+    with _TMDB_LOCK:
+        if cache_key in _TMDB_CACHE:
+            return _TMDB_CACHE[cache_key]
+
+    query = clean_tmdb_query(title)
+    poster_url: str | None = None
+    if query:
+        # 1) Cinemeta (Stremio public metadata)
+        try:
+            u1 = f"https://v3-cinemeta.strem.io/catalog/series/top/search={urllib.parse.quote(query)}.json"
+            req = urllib.request.Request(u1, headers={"User-Agent": "Nuvio-M3U-Addon/1.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                metas = json.loads(resp.read().decode("utf-8")).get("metas") or []
+            if metas and metas[0].get("poster"):
+                poster_url = metas[0]["poster"]
+        except Exception:
+            poster_url = None
+
+        # 2) TVMaze fallback
+        if not poster_url:
+            try:
+                u2 = f"https://api.tvmaze.com/search/shows?q={urllib.parse.quote(query)}"
+                req2 = urllib.request.Request(u2, headers={"User-Agent": "Nuvio-M3U-Addon/1.0"})
+                with urllib.request.urlopen(req2, timeout=5) as resp2:
+                    shows = json.loads(resp2.read().decode("utf-8")) or []
+                if shows:
+                    img = shows[0].get("show", {}).get("image") or {}
+                    poster_url = img.get("medium") or img.get("original")
+            except Exception:
+                poster_url = None
+
+    with _TMDB_LOCK:
+        _TMDB_CACHE[cache_key] = poster_url
+        try:
+            with open(TMDB_CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(_TMDB_CACHE, f, ensure_ascii=False)
+        except OSError:
+            pass
+    return poster_url
+
+
 STORE = PlaylistStore()
 
 
@@ -592,6 +636,15 @@ class AddonHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "public, max-age=86400")
                 self.end_headers()
                 self.wfile.write(img_bytes)
+                return
+
+            free_url = lookup_free_poster(sid, meta["name"])
+            if free_url:
+                self.send_response(302)
+                self._send_cors_headers()
+                self.send_header("Location", free_url)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
                 return
 
             self.send_response(200)
