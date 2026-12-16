@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import difflib
 import os
 import re
 import struct
@@ -663,6 +664,150 @@ def lookup_free_poster(
     return poster_url
 
 
+def _poster_title_variants(title: str) -> list[str]:
+    """Create conservative title variants for a second-pass poster search."""
+    base = clean_tmdb_query(title)
+    candidates = [base]
+
+    # Some playlists include multiple aliases in one title.
+    for separator in (" | ", " / ", " – ", " - ", ": "):
+        if separator in base:
+            candidates.extend(
+                part.strip() for part in base.split(separator)
+                if len(part.strip()) >= 2
+            )
+
+    # Remove common Thai audio/subtitle labels and bracketed release notes.
+    cleaned = re.sub(
+        r"\b(?:พากย์ไทย|เสียงไทย|ซับไทย|บรรยายไทย|uncut|พากย์|ซับ)\b",
+        " ", base, flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) >= 2:
+        candidates.append(cleaned)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        candidate = re.sub(r"\s+", " ", candidate).strip(" -|:/")
+        key = candidate.casefold()
+        if len(candidate) >= 2 and key not in seen:
+            seen.add(key)
+            result.append(candidate)
+    return result[:6]
+
+
+def _poster_title_score(left: str, right: str) -> float:
+    """Return a conservative similarity score for two title strings."""
+    def normalize(value: str) -> str:
+        value = re.sub(r"\(\d{4}\)", " ", value.casefold())
+        return re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
+
+    a, b = normalize(left), normalize(right)
+    if not a or not b:
+        return 0.0
+    if a == b or a in b or b in a:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def lookup_extra_poster(
+    series_id: str, title: str, media_type: str = "series"
+) -> str | None:
+    """Second-pass poster lookup using title variants and public metadata APIs.
+
+    This is intentionally separate from lookup_free_poster so the original
+    lookup order and behavior remain unchanged. Negative cache entries expire
+    after six hours, allowing titles to be retried later.
+    """
+    cache_key = f"poster-recovery:v1:{media_type}:{series_id}"
+    miss_key = f"{cache_key}:miss:{int(time.time() // 21600)}"
+    with _TMDB_LOCK:
+        if cache_key in _TMDB_CACHE:
+            return _TMDB_CACHE[cache_key]
+        if miss_key in _TMDB_CACHE:
+            return None
+
+    variants = _poster_title_variants(title)
+    best_url: str | None = None
+    best_score = 0.0
+    c_type = "movie" if media_type == "movie" else "series"
+
+    # Cinemeta search: query alternate spellings, then prefer the closest title.
+    for query in variants:
+        try:
+            endpoint = (
+                f"https://v3-cinemeta.strem.io/catalog/{c_type}/top/"
+                f"search={urllib.parse.quote(query)}.json"
+            )
+            request = urllib.request.Request(
+                endpoint, headers={"User-Agent": "Nuvio-M3U-Addon/1.0"}
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                items = json.loads(response.read().decode("utf-8")).get("metas") or []
+            for item in items[:10]:
+                poster = item.get("poster")
+                if not poster:
+                    continue
+                score = max(
+                    _poster_title_score(title, item.get("name", "")),
+                    *(_poster_title_score(query, item.get("name", "")) for query in variants),
+                )
+                if score > best_score:
+                    best_score, best_url = score, poster
+            if best_score >= 0.92:
+                break
+        except Exception:
+            continue
+
+    # TVMaze is only useful for series; keep it as a further fallback.
+    if not best_url and media_type != "movie":
+        for query in variants:
+            try:
+                endpoint = (
+                    "https://api.tvmaze.com/search/shows?q="
+                    f"{urllib.parse.quote(query)}"
+                )
+                request = urllib.request.Request(
+                    endpoint, headers={"User-Agent": "Nuvio-M3U-Addon/1.0"}
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    items = json.loads(response.read().decode("utf-8")) or []
+                for item in items[:10]:
+                    show = item.get("show") or {}
+                    image = show.get("image") or {}
+                    poster = image.get("original") or image.get("medium")
+                    if not poster:
+                        continue
+                    score = max(
+                        _poster_title_score(title, show.get("name", "")),
+                        *(_poster_title_score(query, show.get("name", "")) for query in variants),
+                    )
+                    if score > best_score:
+                        best_score, best_url = score, poster
+                if best_score >= 0.92:
+                    break
+            except Exception:
+                continue
+
+    # A low-confidence result is more dangerous than showing the placeholder.
+    if best_score < 0.42:
+        best_url = None
+
+    with _TMDB_LOCK:
+        if best_url:
+            _TMDB_CACHE[cache_key] = best_url
+        else:
+            _TMDB_CACHE[miss_key] = None
+        try:
+            with open(TMDB_CACHE_PATH, "w", encoding="utf-8") as cache_file:
+                json.dump(_TMDB_CACHE, cache_file, ensure_ascii=False)
+        except OSError:
+            pass
+    return best_url
+
+
 STORE = PlaylistStore()
 
 
@@ -875,6 +1020,8 @@ class AddonHandler(BaseHTTPRequestHandler):
                 return
 
             free_url = lookup_free_poster(sid, meta["name"], meta.get("type", "series"))
+            if not free_url:
+                free_url = lookup_extra_poster(sid, meta["name"], meta.get("type", "series"))
             if free_url:
                 self.send_response(302)
                 self._send_cors_headers()
