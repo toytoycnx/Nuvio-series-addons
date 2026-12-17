@@ -34,8 +34,13 @@ TTL_META = int(os.environ.get("INDY_META_TTL", "600"))     # episode lists
 TTL_STREAM = int(os.environ.get("INDY_STREAM_TTL", "1800"))  # resolved links
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 
+# Content type shown in Nuvio/Stremio. "anime" puts the addon under the Anime
+# row; set INDY_TYPE=series to go back to the old behaviour.
+CONTENT_TYPE = os.environ.get("INDY_TYPE", "anime")
+
 ID_PREFIX = "m3u_indy_"
 CATALOG_ID = "indy_anime_new"
+SEARCH_CATALOG_ID = "indy_anime_search"
 SEARCH_FIELDS = "id,link,title,modified_gmt,jetpack_featured_media_url"
 
 RE_EP = re.compile(
@@ -126,21 +131,30 @@ class IndyLive:
             self._posts[pid] = info
         return info
 
+    def _fetch_posts(self, page: int, page_size: int, search: str) -> list[dict[str, Any]] | None:
+        q = {"per_page": page_size, "page": page, "_fields": SEARCH_FIELDS}
+        if search:
+            q.update({"search": search, "orderby": "relevance"})
+        else:
+            q.update({"orderby": "modified", "order": "desc"})
+        body = self._get(f"{BASE}/wp-json/wp/v2/posts?{urllib.parse.urlencode(q)}")
+        try:
+            data = json.loads(body) if body else None
+        except ValueError:
+            return None
+        return data if isinstance(data, list) else None
+
     def catalog(self, search: str | None, genre: str | None, skip: int,
                 page_size: int) -> list[dict[str, Any]]:
         page = skip // page_size + 1
-        key = ("cat", page, page_size, (search or "").strip().lower())
+        term = re.sub(r"\s+", " ", (search or "").strip())
+        key = ("cat", page, page_size, term.lower())
         posts = self._cache.get(key, TTL_CATALOG)
         if posts is None:
-            q = {"per_page": page_size, "page": page, "orderby": "modified",
-                 "order": "desc", "_fields": SEARCH_FIELDS}
-            if search and search.strip():
-                q["search"] = search.strip()
-            body = self._get(f"{BASE}/wp-json/wp/v2/posts?{urllib.parse.urlencode(q)}")
-            try:
-                posts = json.loads(body) if body else None
-            except ValueError:
-                posts = None
+            posts = self._fetch_posts(page, page_size, term)
+            if posts == [] and term and " " in term and page == 1:
+                # multi-word query found nothing: try the longest single word
+                posts = self._fetch_posts(page, page_size, max(term.split(), key=len))
             if posts is None:   # fall back to stale data if the site hiccups
                 posts = self._cache.get(key, 0, allow_stale=True) or []
             else:
@@ -152,7 +166,7 @@ class IndyLive:
                 continue
             metas.append({
                 "id": ID_PREFIX + info["pid"],
-                "type": "series",
+                "type": CONTENT_TYPE,
                 "name": info["name"],
                 "poster": info["logo"],
                 "posterShape": "poster",
@@ -206,7 +220,7 @@ class IndyLive:
             for n in sorted(eps, key=int)
         ]
         return {
-            "id": item_id, "type": "series", "name": info["name"],
+            "id": item_id, "type": CONTENT_TYPE, "name": info["name"],
             "poster": info["logo"], "background": info["logo"],
             "posterShape": "poster", "description": f"{len(videos)} ตอน",
             "videos": videos,

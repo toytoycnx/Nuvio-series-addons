@@ -42,15 +42,20 @@ CACHE_PATH = os.environ.get("CACHE_PATH", os.path.join(BASE_DIR, "playlist_cache
 MOVIES_CACHE_PATH = os.environ.get(
     "MOVIES_CACHE_PATH", os.path.join(BASE_DIR, "movies_cache.m3u")
 )
-TMDB_API_KEY = os.environ.get("c9eeb4157b3d1f7bf0ff082298a3094b", "").strip()
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_CACHE_PATH = os.environ.get(
     "TMDB_CACHE_PATH", os.path.join(BASE_DIR, "tmdb_cache.json")
 )
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.4.0"
+ADDON_VERSION = "1.5.0"
 ID_PREFIX = "m3u_"
+# Content types this addon answers to. "anime" is what the Indy catalog uses.
+VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE)
+# Also expose a search-only Indy catalog under "series" (some clients only
+# search movie/series). Set INDY_SEARCH_ALSO_SERIES=0 once anime search works.
+SEARCH_ALSO_SERIES = os.environ.get("INDY_SEARCH_ALSO_SERIES", "1") not in ("0", "false", "False", "")
 
 RE_GROUP = re.compile(r'group-title="([^"]*)"')
 RE_LOGO = re.compile(r'tvg-logo="([^"]*)"')
@@ -858,11 +863,23 @@ def build_manifest() -> dict[str, Any]:
         {"name": "search", "isRequired": False},
         {"name": "skip", "isRequired": False},
     ]
+    def search_only(cat_type: str, cat_id: str, name: str) -> dict[str, Any]:
+        # Search-only catalogs (required "search") are hidden from the home
+        # screen and are what most clients query for the search box.
+        return {
+            "type": cat_type,
+            "id": cat_id,
+            "name": name,
+            "extra": [{"name": "search", "isRequired": True}],
+            "extraSupported": ["search"],
+            "extraRequired": ["search"],
+        }
+
     indy_catalogs = []
     if indy_live.ENABLED:
         indy_catalogs.append(
             {
-                "type": "series",
+                "type": indy_live.CONTENT_TYPE,
                 "id": indy_live.CATALOG_ID,
                 "name": "Indy Anime (สดจากเว็บ)",
                 "extra": [
@@ -871,8 +888,22 @@ def build_manifest() -> dict[str, Any]:
                     {"name": "search", "isRequired": False},
                     {"name": "skip", "isRequired": False},
                 ],
+                "extraSupported": ["genre", "search", "skip"],
             }
         )
+        indy_catalogs.append(
+            search_only(indy_live.CONTENT_TYPE, indy_live.SEARCH_CATALOG_ID,
+                        "Indy Anime (ค้นหา)")
+        )
+        if SEARCH_ALSO_SERIES and indy_live.CONTENT_TYPE != "series":
+            indy_catalogs.append(
+                search_only("series", indy_live.SEARCH_CATALOG_ID,
+                            "Indy Anime (ค้นหา)")
+            )
+    m3u_search_catalogs = [
+        search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),
+        search_only("movie", "m3u_movies_search", "Movies VOD (ค้นหา)"),
+    ]
     return {
         "id": ADDON_ID,
         "version": ADDON_VERSION,
@@ -880,10 +911,10 @@ def build_manifest() -> dict[str, Any]:
         "description": "ซีรีส์และภาพยนตร์ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
         "resources": [
             "catalog",
-            {"name": "meta", "types": ["series", "movie"], "idPrefixes": [ID_PREFIX]},
-            {"name": "stream", "types": ["series", "movie"], "idPrefixes": [ID_PREFIX]},
+            {"name": "meta", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX]},
+            {"name": "stream", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX]},
         ],
-        "types": ["series", "movie"],
+        "types": list(dict.fromkeys(VALID_TYPES)),
         "idPrefixes": [ID_PREFIX],
         "catalogs": [
             {
@@ -910,6 +941,7 @@ def build_manifest() -> dict[str, Any]:
                 "name": "Movies VOD (เรียง A-Z / ก-ฮ)",
                 "extra": movie_extras,
             },
+            *m3u_search_catalogs,
             *indy_catalogs,
         ],
     }
@@ -1093,7 +1125,7 @@ class AddonHandler(BaseHTTPRequestHandler):
         # Catalog: /catalog/<type>/<id>.json or /catalog/<type>/<id>/<extra>.json
         if path.startswith("/catalog/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) < 3 or parts[1] not in ("series", "movie"):
+            if len(parts) < 3 or parts[1] not in VALID_TYPES:
                 self._send_json({"metas": []})
                 return
 
@@ -1117,10 +1149,12 @@ class AddonHandler(BaseHTTPRequestHandler):
                 skip = 0
 
             base_url = self._base_url()
-            if catalog_id == indy_live.CATALOG_ID:
+            if catalog_id in (indy_live.CATALOG_ID, indy_live.SEARCH_CATALOG_ID):
                 live = INDY.catalog(search, genre, skip, PAGE_SIZE) if indy_live.ENABLED else []
+                # answer with the same type the client asked for
                 self._send_json(
-                    {"metas": [{**m, "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
+                    {"metas": [{**m, "type": media_type,
+                                "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
                 )
                 return
             items = [
@@ -1139,7 +1173,7 @@ class AddonHandler(BaseHTTPRequestHandler):
         # Meta: /meta/<type>/<id>.json
         if path.startswith("/meta/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) >= 3 and parts[1] in ("series", "movie"):
+            if len(parts) >= 3 and parts[1] in VALID_TYPES:
                 media_type = parts[1]
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
@@ -1152,6 +1186,8 @@ class AddonHandler(BaseHTTPRequestHandler):
                     base_url = self._base_url()
                     poster_url = f"{base_url}/poster/{item_id}.jpg"
                     enriched = {**meta, "poster": poster_url, "background": poster_url}
+                    if item_id.startswith(indy_live.ID_PREFIX):
+                        enriched["type"] = media_type
                     self._send_json({"meta": enriched})
                     return
             self._send_json({"meta": None}, status=404)
@@ -1160,7 +1196,7 @@ class AddonHandler(BaseHTTPRequestHandler):
         # Stream: /stream/<type>/<video_id>.json
         if path.startswith("/stream/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) >= 3 and parts[1] in ("series", "movie"):
+            if len(parts) >= 3 and parts[1] in VALID_TYPES:
                 media_type = parts[1]
                 video_id = urllib.parse.unquote(parts[2])
                 if video_id.endswith(".json"):
