@@ -22,6 +22,9 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import indy_live
+from indy_live import INDY
+
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
     "https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Series_VOD_CLEAN.m3u",
@@ -46,7 +49,7 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.3.0"
+ADDON_VERSION = "1.4.0"
 ID_PREFIX = "m3u_"
 
 RE_GROUP = re.compile(r'group-title="([^"]*)"')
@@ -401,7 +404,12 @@ class PlaylistStore:
     def refresh(self) -> None:
         """Download Series and Movies M3U playlists and update index."""
         try:
-            raw_series = self._fetch_text(PLAYLIST_URL)
+            # M3U_URL may hold several comma-separated playlist URLs; they are merged.
+            raw_series = "\n".join(
+                self._fetch_text(u.strip())
+                for u in PLAYLIST_URL.split(",")
+                if u.strip()
+            )
             parsed_series = parse_m3u(raw_series)
             try:
                 with open(CACHE_PATH, "w", encoding="utf-8") as f:
@@ -850,6 +858,21 @@ def build_manifest() -> dict[str, Any]:
         {"name": "search", "isRequired": False},
         {"name": "skip", "isRequired": False},
     ]
+    indy_catalogs = []
+    if indy_live.ENABLED:
+        indy_catalogs.append(
+            {
+                "type": "series",
+                "id": indy_live.CATALOG_ID,
+                "name": "Indy Anime (สดจากเว็บ)",
+                "extra": [
+                    {"name": "genre", "isRequired": False,
+                     "options": ["พากย์ไทย", "ซับไทย"]},
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
+            }
+        )
     return {
         "id": ADDON_ID,
         "version": ADDON_VERSION,
@@ -887,6 +910,7 @@ def build_manifest() -> dict[str, Any]:
                 "name": "Movies VOD (เรียง A-Z / ก-ฮ)",
                 "extra": movie_extras,
             },
+            *indy_catalogs,
         ],
     }
 
@@ -984,13 +1008,40 @@ class AddonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json({"ok": True, **STORE.stats()})
+            self._send_json({"ok": True, **STORE.stats(), **INDY.stats()})
             return
 
         if path.startswith("/poster/"):
             sid = urllib.parse.unquote(path[len("/poster/") :])
             if sid.endswith(".jpg"):
                 sid = sid[:-4]
+            if sid.startswith(indy_live.ID_PREFIX):
+                logo = INDY.poster_source(sid)
+                orig = fetch_original_poster(logo) if logo else None
+                if orig is not None:
+                    img_bytes, ctype = orig
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                    return
+                if logo:
+                    self.send_response(302)
+                    self._send_cors_headers()
+                    self.send_header("Location", logo)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(FALLBACK_PNG)))
+                self.end_headers()
+                self.wfile.write(FALLBACK_PNG)
+                return
+
             meta = STORE.get_meta(sid)
             if meta is None:
                 self.send_response(404)
@@ -1066,6 +1117,12 @@ class AddonHandler(BaseHTTPRequestHandler):
                 skip = 0
 
             base_url = self._base_url()
+            if catalog_id == indy_live.CATALOG_ID:
+                live = INDY.catalog(search, genre, skip, PAGE_SIZE) if indy_live.ENABLED else []
+                self._send_json(
+                    {"metas": [{**m, "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
+                )
+                return
             items = [
                 {**m, "poster": f"{base_url}/poster/{m['id']}.jpg"}
                 for m in STORE.get_catalog(
@@ -1087,7 +1144,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
                     item_id = item_id[:-5]
-                meta = STORE.get_meta(item_id, media_type=media_type)
+                if item_id.startswith(indy_live.ID_PREFIX):
+                    meta = INDY.meta(item_id) if indy_live.ENABLED else None
+                else:
+                    meta = STORE.get_meta(item_id, media_type=media_type)
                 if meta is not None:
                     base_url = self._base_url()
                     poster_url = f"{base_url}/poster/{item_id}.jpg"
@@ -1105,6 +1165,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                 video_id = urllib.parse.unquote(parts[2])
                 if video_id.endswith(".json"):
                     video_id = video_id[:-5]
+                if video_id.startswith(indy_live.ID_PREFIX):
+                    streams = INDY.streams(video_id) if indy_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
                 self._send_json({"streams": STORE.get_streams(video_id, media_type=media_type)})
                 return
             self._send_json({"streams": []})
