@@ -302,6 +302,55 @@ class MokaLive:
         }
 
     # ---------- stream ----------
+    def _extract_stream_candidates(self, watch_page_html: str, watch_url: str) -> list[tuple[str, str, str]]:
+        """Return list of (label, stream_url, referer) extracted from a watch page."""
+        candidates: list[tuple[str, str, str]] = []
+        seen_urls: set[str] = set()
+
+        def add_cand(label: str, u: str, ref: str) -> None:
+            u = html.unescape(u).strip()
+            if not u or u in seen_urls:
+                return
+            seen_urls.add(u)
+            candidates.append((label, u, ref))
+
+        # 1) Direct HLS / MP4 URLs inside watch page HTML
+        for m in re.finditer(r'https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*', watch_page_html or "", re.I):
+            add_cand("Direct", m.group(0), BASE + "/")
+
+        # 2) All iframes on the watch page (prioritize team-indy / embed)
+        iframes: list[str] = []
+        for m in RE_IFRAME.finditer(watch_page_html or ""):
+            u = html.unescape(m.group(1)).strip()
+            if u not in iframes:
+                iframes.append(u)
+        for m in RE_IFRAME_ANY.finditer(watch_page_html or ""):
+            u = html.unescape(m.group(1)).strip()
+            if u not in iframes:
+                iframes.append(u)
+
+        for idx, iframe in enumerate(iframes, start=1):
+            full_iframe = urllib.parse.urljoin(watch_url, iframe)
+            parsed = urllib.parse.urlsplit(full_iframe)
+            ref = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else REFERER
+
+            vid = RE_VID.search(full_iframe)
+            if vid:
+                add_cand(f"HLS #{idx}", HLS_TEMPLATE.format(id=vid.group(1)), ref)
+
+            # Resolve embed page for playerlink / m3u8 / mp4
+            resolve_embed = os.environ.get("MOKA_RESOLVE_EMBED", "1") not in ("0", "false", "False", "")
+            if resolve_embed:
+                emb = self._get(full_iframe, referer=watch_url)
+                if emb:
+                    pm = RE_PLAYERLINK.search(emb)
+                    if pm:
+                        add_cand(f"Stream #{idx}", pm.group(1), ref)
+                    for m in re.finditer(r'https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*', emb, re.I):
+                        add_cand(f"Media #{idx}", m.group(0), ref)
+
+        return candidates
+
     def streams(self, video_id: str) -> list[dict[str, Any]]:
         if not video_id.startswith(ID_PREFIX):
             return []
@@ -310,47 +359,51 @@ class MokaLive:
         except ValueError:
             return []
         pid = sid[len(ID_PREFIX):]
-        key = ("stream", pid, ep)
-        cached = self._cache.get(key, TTL_STREAM)
-        if cached is None:
+        if not ep.isdigit():
+            return []
+
+        key = ("streams_v2", pid, str(int(ep)))
+        cached_list = self._cache.get(key, TTL_STREAM)
+        if cached_list is None:
             eps = self._episodes(pid) or {}
-            ep_info = eps.get(str(int(ep))) if ep.isdigit() else None
+            ep_info = eps.get(str(int(ep)))
             watch = ep_info["url"] if ep_info else None
             if not watch:
+                info = self._posts.get(pid) or self._load_post(pid) or {}
+                slug = info.get("link", "").rstrip("/").rsplit("/", 1)[-1]
+                if slug:
+                    watch = f"{BASE}/watch/{slug}-ep-{int(ep)}/"
+            if not watch:
                 return []
+
             info = self._posts.get(pid) or {}
-            wp = self._get(watch, referer=info.get("link"))
-            m = RE_IFRAME.search(wp or "") or RE_IFRAME_ANY.search(wp or "")
-            if not m:
+            wp = self._get(watch, referer=info.get("link") or (BASE + "/"))
+            if not wp:
                 return []
-            iframe = html.unescape(m.group(1))
-            parsed = urllib.parse.urlsplit(iframe)
-            ref = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else REFERER
-            vid = RE_VID.search(iframe)
-            if not vid:
+
+            raw_cands = self._extract_stream_candidates(wp, watch)
+            if not raw_cands:
                 return []
-            url = HLS_TEMPLATE.format(id=vid.group(1))
-            if os.environ.get("MOKA_RESOLVE_EMBED") == "1":
-                emb = self._get(iframe, referer=BASE + "/")
-                pm = RE_PLAYERLINK.search(emb or "")
-                if pm:
-                    url = pm.group(1)
-            cached = {"url": url, "referer": ref}
-            self._cache.put(key, cached)
+            cached_list = [{"label": lbl, "url": u, "referer": r} for lbl, u, r in raw_cands]
+            self._cache.put(key, cached_list)
 
         info = self._posts.get(pid) or {}
-        stream: dict[str, Any] = {
-            "name": "Anime-Moka",
-            "title": f"{info.get('name', 'Anime')} - ตอนที่ {ep}",
-            "url": cached["url"],
-        }
-        stream_ref = cached.get("referer") or REFERER
-        if stream_ref:
-            stream["behaviorHints"] = {
-                "notWebReady": True,
-                "proxyHeaders": {"request": {"Referer": stream_ref}},
+        base_title = f"{info.get('name') or info.get('title') or 'Anime'} - ตอนที่ {int(ep)}"
+        out: list[dict[str, Any]] = []
+        for item in cached_list:
+            stream_obj: dict[str, Any] = {
+                "name": f"Anime-Moka ({item['label']})",
+                "title": base_title,
+                "url": item["url"],
             }
-        return [stream]
+            stream_ref = item.get("referer") or REFERER
+            if stream_ref:
+                stream_obj["behaviorHints"] = {
+                    "notWebReady": True,
+                    "proxyHeaders": {"request": {"Referer": stream_ref}},
+                }
+            out.append(stream_obj)
+        return out
 
     def poster_source(self, item_id: str) -> str:
         info = self._posts.get(item_id[len(ID_PREFIX):]) or {}
