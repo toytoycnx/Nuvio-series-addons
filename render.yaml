@@ -20,5 +20,10 @@ services:
         value: "1"
       - key: INDY_TTL          # seconds to cache the catalog (new series show up within this time)
         value: "300"
+      # --- anime-moka.com live source (no M3U needed) ---
+      - key: MOKA_LIVE
+        value: "1"
+      - key: MOKA_TTL          # seconds to cache the catalog (new series show up within this time)
+        value: "300"
       - key: TMDB_API_KEY
         sync: false   # ใส่ค่าเองในหน้า Render (ไม่ต้องเก็บในเรโป)

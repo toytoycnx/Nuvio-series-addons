@@ -24,6 +24,8 @@ from typing import Any
 
 import indy_live
 from indy_live import INDY
+import moka_live
+from moka_live import MOKA
 
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
@@ -52,10 +54,13 @@ ADDON_NAME = "Series & Movies VOD (M3U)"
 ADDON_VERSION = "1.5.0"
 ID_PREFIX = "m3u_"
 # Content types this addon answers to. "anime" is what the Indy catalog uses.
-VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE)
-# Also expose a search-only Indy catalog under "series" (some clients only
+VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE)
+# Also expose a search-only Indy/Moka catalog under "series" (some clients only
 # search movie/series). Set INDY_SEARCH_ALSO_SERIES=0 once anime search works.
 SEARCH_ALSO_SERIES = os.environ.get("INDY_SEARCH_ALSO_SERIES", "1") not in ("0", "false", "False", "")
+MOKA_SEARCH_ALSO_SERIES = os.environ.get(
+    "MOKA_SEARCH_ALSO_SERIES", "1" if SEARCH_ALSO_SERIES else "0"
+) not in ("0", "false", "False", "")
 
 RE_GROUP = re.compile(r'group-title="([^"]*)"')
 RE_LOGO = re.compile(r'tvg-logo="([^"]*)"')
@@ -900,6 +905,31 @@ def build_manifest() -> dict[str, Any]:
                 search_only("series", indy_live.SEARCH_CATALOG_ID,
                             "Indy Anime (ค้นหา)")
             )
+    moka_catalogs = []
+    if moka_live.ENABLED:
+        moka_catalogs.append(
+            {
+                "type": moka_live.CONTENT_TYPE,
+                "id": moka_live.CATALOG_ID,
+                "name": "Anime-Moka (สดจากเว็บ)",
+                "extra": [
+                    {"name": "genre", "isRequired": False,
+                     "options": ["พากย์ไทย", "ซับไทย"]},
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
+                "extraSupported": ["genre", "search", "skip"],
+            }
+        )
+        moka_catalogs.append(
+            search_only(moka_live.CONTENT_TYPE, moka_live.SEARCH_CATALOG_ID,
+                        "Anime-Moka (ค้นหา)")
+        )
+        if MOKA_SEARCH_ALSO_SERIES and moka_live.CONTENT_TYPE != "series":
+            moka_catalogs.append(
+                search_only("series", moka_live.SEARCH_CATALOG_ID,
+                            "Anime-Moka (ค้นหา)")
+            )
     m3u_search_catalogs = [
         search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),
         search_only("movie", "m3u_movies_search", "Movies VOD (ค้นหา)"),
@@ -943,6 +973,7 @@ def build_manifest() -> dict[str, Any]:
             },
             *m3u_search_catalogs,
             *indy_catalogs,
+            *moka_catalogs,
         ],
     }
 
@@ -1040,15 +1071,16 @@ class AddonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json({"ok": True, **STORE.stats(), **INDY.stats()})
+            self._send_json({"ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats()})
             return
 
         if path.startswith("/poster/"):
             sid = urllib.parse.unquote(path[len("/poster/") :])
             if sid.endswith(".jpg"):
                 sid = sid[:-4]
-            if sid.startswith(indy_live.ID_PREFIX):
-                logo = INDY.poster_source(sid)
+            if sid.startswith(indy_live.ID_PREFIX) or sid.startswith(moka_live.ID_PREFIX):
+                is_moka = sid.startswith(moka_live.ID_PREFIX)
+                logo = MOKA.poster_source(sid) if is_moka else INDY.poster_source(sid)
                 orig = fetch_original_poster(logo) if logo else None
                 if orig is not None:
                     img_bytes, ctype = orig
@@ -1157,6 +1189,13 @@ class AddonHandler(BaseHTTPRequestHandler):
                                 "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
                 )
                 return
+            if catalog_id in (moka_live.CATALOG_ID, moka_live.SEARCH_CATALOG_ID):
+                live = MOKA.catalog(search, genre, skip, PAGE_SIZE) if moka_live.ENABLED else []
+                self._send_json(
+                    {"metas": [{**m, "type": media_type,
+                                "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
+                )
+                return
             items = [
                 {**m, "poster": f"{base_url}/poster/{m['id']}.jpg"}
                 for m in STORE.get_catalog(
@@ -1180,13 +1219,15 @@ class AddonHandler(BaseHTTPRequestHandler):
                     item_id = item_id[:-5]
                 if item_id.startswith(indy_live.ID_PREFIX):
                     meta = INDY.meta(item_id) if indy_live.ENABLED else None
+                elif item_id.startswith(moka_live.ID_PREFIX):
+                    meta = MOKA.meta(item_id) if moka_live.ENABLED else None
                 else:
                     meta = STORE.get_meta(item_id, media_type=media_type)
                 if meta is not None:
                     base_url = self._base_url()
                     poster_url = f"{base_url}/poster/{item_id}.jpg"
                     enriched = {**meta, "poster": poster_url, "background": poster_url}
-                    if item_id.startswith(indy_live.ID_PREFIX):
+                    if item_id.startswith((indy_live.ID_PREFIX, moka_live.ID_PREFIX)):
                         enriched["type"] = media_type
                     self._send_json({"meta": enriched})
                     return
@@ -1203,6 +1244,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                     video_id = video_id[:-5]
                 if video_id.startswith(indy_live.ID_PREFIX):
                     streams = INDY.streams(video_id) if indy_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
+                if video_id.startswith(moka_live.ID_PREFIX):
+                    streams = MOKA.streams(video_id) if moka_live.ENABLED else []
                     self._send_json({"streams": streams})
                     return
                 self._send_json({"streams": STORE.get_streams(video_id, media_type=media_type)})
