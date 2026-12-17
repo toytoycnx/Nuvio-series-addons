@@ -90,7 +90,8 @@ def _is_ad_media_url(url: str) -> bool:
     bad_tokens = (
         "15sec", "30sec", "60sec",
         "/ad/", "/ads/", "_ad_", "-ad-", "ad_", "ad-",
-        "promo", "banner", "sponsor", "1xbet",
+        "promo", "banner", "sponsor", "logo",
+        "1xbet", "ufa", "pgslot", "slot", "bet", "casino", "poker",
     )
     return any(tok in u for tok in bad_tokens)
 
@@ -327,13 +328,7 @@ class MokaLive:
             seen_urls.add(u)
             candidates.append((label, u, ref))
 
-        # 1) Direct HLS / MP4 URLs inside watch page HTML (skip ad/promo clips)
-        for m in RE_MEDIA_URL.finditer(watch_page_html or ""):
-            u = m.group(0)
-            if not _is_ad_media_url(u):
-                add_cand("Direct", u, BASE + "/")
-
-        # 2) All iframes on the watch page (prioritize team-indy / embed)
+        # 1) All iframes on the watch page (prioritize team-indy / embed)
         iframes: list[str] = []
         for m in RE_IFRAME.finditer(watch_page_html or ""):
             u = html.unescape(m.group(1)).strip()
@@ -344,6 +339,10 @@ class MokaLive:
             if u not in iframes:
                 iframes.append(u)
 
+        # Prefer embed/media streams from embed pages over raw HLS_TEMPLATE guesses
+        embed_streams: list[tuple[str, str, str]] = []
+        hls_guesses: list[tuple[str, str, str]] = []
+
         for idx, iframe in enumerate(iframes, start=1):
             full_iframe = urllib.parse.urljoin(watch_url, iframe)
             parsed = urllib.parse.urlsplit(full_iframe)
@@ -351,20 +350,35 @@ class MokaLive:
 
             vid = RE_VID.search(full_iframe)
             if vid:
-                add_cand(f"HLS #{idx}", HLS_TEMPLATE.format(id=vid.group(1)), ref)
+                hls_guesses.append((f"HLS #{idx}", HLS_TEMPLATE.format(id=vid.group(1)), ref))
 
-            # Resolve embed page for playerlink / m3u8 / mp4
             resolve_embed = os.environ.get("MOKA_RESOLVE_EMBED", "1") not in ("0", "false", "False", "")
             if resolve_embed:
                 emb = self._get(full_iframe, referer=watch_url)
                 if emb:
                     pm = RE_PLAYERLINK.search(emb)
-                    if pm:
-                        add_cand(f"Stream #{idx}", pm.group(1), ref)
+                    if pm and not _is_ad_media_url(pm.group(1)):
+                        embed_streams.append((f"Stream #{idx}", pm.group(1), ref))
                     for m in RE_MEDIA_URL.finditer(emb):
                         u = m.group(0)
                         if not _is_ad_media_url(u):
-                            add_cand(f"Media #{idx}", u, ref)
+                            embed_streams.append((f"Media #{idx}", u, ref))
+
+        # 2) Direct HLS / MP4 URLs inside watch page HTML (skip ad/promo/logo clips)
+        direct_streams: list[tuple[str, str, str]] = []
+        for m in RE_MEDIA_URL.finditer(watch_page_html or ""):
+            u = m.group(0)
+            if not _is_ad_media_url(u):
+                direct_streams.append(("Direct", u, BASE + "/"))
+
+        for lbl, u, r in embed_streams:
+            add_cand(lbl, u, r)
+        for lbl, u, r in direct_streams:
+            add_cand(lbl, u, r)
+        # Keep HLS guesses only if no real playable stream was resolved
+        if not candidates:
+            for lbl, u, r in hls_guesses:
+                add_cand(lbl, u, r)
 
         return candidates
 
