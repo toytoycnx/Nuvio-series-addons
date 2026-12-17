@@ -42,7 +42,7 @@ CACHE_PATH = os.environ.get("CACHE_PATH", os.path.join(BASE_DIR, "playlist_cache
 MOVIES_CACHE_PATH = os.environ.get(
     "MOVIES_CACHE_PATH", os.path.join(BASE_DIR, "movies_cache.m3u")
 )
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+TMDB_API_KEY = os.environ.get("c9eeb4157b3d1f7bf0ff082298a3094b", "").strip()
 TMDB_CACHE_PATH = os.environ.get(
     "TMDB_CACHE_PATH", os.path.join(BASE_DIR, "tmdb_cache.json")
 )
