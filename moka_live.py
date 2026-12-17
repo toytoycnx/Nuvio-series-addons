@@ -85,6 +85,16 @@ def group_name(title: str) -> str:
     return f"{base} ({lg})" if lg else base
 
 
+def _is_ad_media_url(url: str) -> bool:
+    u = url.lower()
+    bad_tokens = (
+        "15sec", "30sec", "60sec",
+        "/ad/", "/ads/", "_ad_", "-ad-", "ad_", "ad-",
+        "promo", "banner", "sponsor", "1xbet",
+    )
+    return any(tok in u for tok in bad_tokens)
+
+
 def _featured_media_url(post: dict[str, Any]) -> str:
     embedded = post.get("_embedded") or {}
     media = embedded.get("wp:featuredmedia") or []
@@ -317,9 +327,11 @@ class MokaLive:
             seen_urls.add(u)
             candidates.append((label, u, ref))
 
-        # 1) Direct HLS / MP4 URLs inside watch page HTML
+        # 1) Direct HLS / MP4 URLs inside watch page HTML (skip ad/promo clips)
         for m in RE_MEDIA_URL.finditer(watch_page_html or ""):
-            add_cand("Direct", m.group(0), BASE + "/")
+            u = m.group(0)
+            if not _is_ad_media_url(u):
+                add_cand("Direct", u, BASE + "/")
 
         # 2) All iframes on the watch page (prioritize team-indy / embed)
         iframes: list[str] = []
@@ -350,7 +362,9 @@ class MokaLive:
                     if pm:
                         add_cand(f"Stream #{idx}", pm.group(1), ref)
                     for m in RE_MEDIA_URL.finditer(emb):
-                        add_cand(f"Media #{idx}", m.group(0), ref)
+                        u = m.group(0)
+                        if not _is_ad_media_url(u):
+                            add_cand(f"Media #{idx}", u, ref)
 
         return candidates
 
