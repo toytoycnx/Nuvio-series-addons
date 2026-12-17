@@ -50,11 +50,11 @@ RE_WATCH_LINK = re.compile(
 RE_EP_TEXT = re.compile(r"ตอนที่\s*([\d.]+)")
 RE_EP_URL = re.compile(r"-ep-([\d.]+)/?(?:[?#]|$)", re.I)
 RE_OG_IMAGE = re.compile(
-    r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+    r'<meta[^>]+property=["\x27]og:image["\x27][^>]+content=["\x27]([^"\x27]+)["\x27]',
     re.I,
 )
 RE_OG_DESC = re.compile(
-    r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+    r'<meta[^>]+property=["\x27]og:description["\x27][^>]+content=["\x27]([^"\x27]+)["\x27]',
     re.I,
 )
 RE_IFRAME = re.compile(
@@ -64,6 +64,7 @@ RE_IFRAME = re.compile(
 RE_IFRAME_ANY = re.compile(r'<iframe[^>]+src="(https?://[^"]+)"', re.I)
 RE_VID = re.compile(r"/(?:embed3?|server2)/([A-Za-z0-9_-]+)")
 RE_PLAYERLINK = re.compile(r'var\s+playerlink\s*=\s*"([^"]+\.m3u8[^"]*)"')
+RE_MEDIA_URL = re.compile(r'https?://[^"\x27\s<>]+\.(?:m3u8|mp4)[^"\x27\s<>]*', re.I)
 RE_TAG = re.compile(r"<[^>]+>")
 
 
@@ -302,7 +303,9 @@ class MokaLive:
         }
 
     # ---------- stream ----------
-    def _extract_stream_candidates(self, watch_page_html: str, watch_url: str) -> list[tuple[str, str, str]]:
+    def _extract_stream_candidates(
+        self, watch_page_html: str, watch_url: str
+    ) -> list[tuple[str, str, str]]:
         """Return list of (label, stream_url, referer) extracted from a watch page."""
         candidates: list[tuple[str, str, str]] = []
         seen_urls: set[str] = set()
@@ -315,7 +318,7 @@ class MokaLive:
             candidates.append((label, u, ref))
 
         # 1) Direct HLS / MP4 URLs inside watch page HTML
-        for m in re.finditer(r'https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*', watch_page_html or "", re.I):
+        for m in RE_MEDIA_URL.finditer(watch_page_html or ""):
             add_cand("Direct", m.group(0), BASE + "/")
 
         # 2) All iframes on the watch page (prioritize team-indy / embed)
@@ -346,7 +349,7 @@ class MokaLive:
                     pm = RE_PLAYERLINK.search(emb)
                     if pm:
                         add_cand(f"Stream #{idx}", pm.group(1), ref)
-                    for m in re.finditer(r'https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*', emb, re.I):
+                    for m in RE_MEDIA_URL.finditer(emb):
                         add_cand(f"Media #{idx}", m.group(0), ref)
 
         return candidates
