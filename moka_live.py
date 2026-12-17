@@ -50,11 +50,11 @@ RE_WATCH_LINK = re.compile(
 RE_EP_TEXT = re.compile(r"ตอนที่\s*([\d.]+)")
 RE_EP_URL = re.compile(r"-ep-([\d.]+)/?(?:[?#]|$)", re.I)
 RE_OG_IMAGE = re.compile(
-    r'<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']',
+    r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
     re.I,
 )
 RE_OG_DESC = re.compile(
-    r'<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']',
+    r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
     re.I,
 )
 RE_IFRAME = re.compile(
