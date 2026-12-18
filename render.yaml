@@ -15,32 +15,56 @@ services:
         value: https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Movies_VOD_fixed.m3u
       - key: REFRESH_INTERVAL
         value: "3600"
-      # --- indy-anime.net live source (no M3U needed) ---
+
+      # --- หมวดหมู่หลักสำหรับ Indy / Moka ---
+      - key: ROW_TYPE
+        value: anime
+
+      # --- indy-anime.net live source ---
       - key: INDY_LIVE
         value: "1"
-      - key: INDY_TTL          # seconds to cache the catalog (new series show up within this time)
+      - key: INDY_TTL
         value: "300"
-      # --- anime-moka.com live source (no M3U needed) ---
+
+      # --- anime-moka.com live source ---
       - key: MOKA_LIVE
         value: "1"
-      - key: MOKA_TTL          # seconds to cache the catalog (new series show up within this time)
+      - key: MOKA_TTL
         value: "300"
+
+      # --- WOW Drama / 123HD / MoviesDooFree ---
+      - key: WOW_ENABLED
+        value: "1"
+      - key: H23_ENABLED
+        value: "1"
+      - key: MDO_LIVE
+        value: "1"
+      - key: MDO_TTL
+        value: "900"
+      - key: WP_TTL
+        value: "600"
+      - key: WP_MAX_IFRAMES
+        value: "6"
+
       # --- NEW badge rules ---
-      - key: NEW_DAYS         # Indy/Moka: updated within N days -> NEW badge
+      - key: NEW_DAYS
         value: "3"
-      - key: WP_NEW_COUNT     # 123HD/WOW/DooFree: first N titles of the newest list -> NEW badge
+      - key: WP_NEW_COUNT
         value: "20"
-      # - key: BADGE_SCALE    # NEW badge size (fraction of cover width, default 0.07; old was 0.13)
+      # - key: BADGE_SCALE
       #   value: "0.07"
-      # --- optional: if a whole site is Thai-dub or Thai-sub, set it here ---
+
+      # --- optional: ตั้งค่าภาษาเริ่มต้นของแต่ละเว็บ ---
       # - key: WOW_DEFAULT_LANG
       #   value: ซับไทย
       # - key: H23_DEFAULT_LANG
       #   value: พากย์ไทย
       # - key: MDO_DEFAULT_LANG
       #   value: พากย์ไทย
-      # --- only if /diag shows a site blocks Render's IP: proxy for the scrapers ---
+
+      # --- only if /diag shows a site blocks Render's IP ---
       # - key: PROVIDER_PROXY
       #   value: http://user:pass@host:port
+
       - key: TMDB_API_KEY
         sync: false   # ใส่ค่าเองในหน้า Render (ไม่ต้องเก็บในเรโป)
