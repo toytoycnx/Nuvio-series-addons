@@ -26,6 +26,10 @@ import indy_live
 from indy_live import INDY
 import moka_live
 from moka_live import MOKA
+import kicksball_live
+from kicksball_live import KICKSBALL
+import moviesdoofree_live
+from moviesdoofree_live import MDO
 
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
@@ -51,10 +55,11 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.5.0"
+ADDON_VERSION = "1.7.0"
 ID_PREFIX = "m3u_"
 # Content types this addon answers to. "anime" is what the Indy catalog uses.
-VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE)
+VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE,
+               kicksball_live.CONTENT_TYPE, moviesdoofree_live.CONTENT_TYPE)
 # Also expose a search-only Indy/Moka catalog under "series" (some clients only
 # search movie/series). Set INDY_SEARCH_ALSO_SERIES=0 once anime search works.
 SEARCH_ALSO_SERIES = os.environ.get("INDY_SEARCH_ALSO_SERIES", "1") not in ("0", "false", "False", "")
@@ -930,6 +935,38 @@ def build_manifest() -> dict[str, Any]:
                 search_only("series", moka_live.SEARCH_CATALOG_ID,
                             "Anime-Moka (ค้นหา)")
             )
+    mdo_catalogs = []
+    if moviesdoofree_live.ENABLED:
+        mdo_catalogs.append(
+            {
+                "type": moviesdoofree_live.CONTENT_TYPE,
+                "id": moviesdoofree_live.CATALOG_ID,
+                "name": "MoviesDooFree (สดจากเว็บ)",
+                "extra": [
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
+                "extraSupported": ["search", "skip"],
+            }
+        )
+        mdo_catalogs.append(
+            search_only(moviesdoofree_live.CONTENT_TYPE, moviesdoofree_live.SEARCH_CATALOG_ID,
+                        "MoviesDooFree (ค้นหา)")
+        )
+    kicksball_catalogs = []
+    if kicksball_live.ENABLED:
+        kicksball_catalogs.append(
+            {
+                "type": kicksball_live.CONTENT_TYPE,
+                "id": kicksball_live.CATALOG_ID,
+                "name": "KicksBall TV (ช่องสด)",
+                "extra": [
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
+                "extraSupported": ["search", "skip"],
+            }
+        )
     m3u_search_catalogs = [
         search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),
         search_only("movie", "m3u_movies_search", "Movies VOD (ค้นหา)"),
@@ -974,6 +1011,8 @@ def build_manifest() -> dict[str, Any]:
             *m3u_search_catalogs,
             *indy_catalogs,
             *moka_catalogs,
+            *kicksball_catalogs,
+            *mdo_catalogs,
         ],
     }
 
@@ -1189,6 +1228,14 @@ class AddonHandler(BaseHTTPRequestHandler):
                                 "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
                 )
                 return
+            if catalog_id in (moviesdoofree_live.CATALOG_ID, moviesdoofree_live.SEARCH_CATALOG_ID):
+                live = MDO.catalog(search, genre, skip, PAGE_SIZE) if moviesdoofree_live.ENABLED else []
+                self._send_json({"metas": live})
+                return
+            if catalog_id == kicksball_live.CATALOG_ID:
+                live = KICKSBALL.catalog(search, genre, skip, PAGE_SIZE) if kicksball_live.ENABLED else []
+                self._send_json({"metas": live})
+                return
             if catalog_id in (moka_live.CATALOG_ID, moka_live.SEARCH_CATALOG_ID):
                 live = MOKA.catalog(search, genre, skip, PAGE_SIZE) if moka_live.ENABLED else []
                 self._send_json(
@@ -1217,6 +1264,20 @@ class AddonHandler(BaseHTTPRequestHandler):
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
                     item_id = item_id[:-5]
+                if item_id.startswith(moviesdoofree_live.ID_PREFIX):
+                    m = MDO.meta(item_id) if moviesdoofree_live.ENABLED else None
+                    if m is not None:
+                        self._send_json({"meta": m})
+                        return
+                    self._send_json({"meta": None}, status=404)
+                    return
+                if item_id.startswith(kicksball_live.ID_PREFIX):
+                    kb = KICKSBALL.meta(item_id) if kicksball_live.ENABLED else None
+                    if kb is not None:
+                        self._send_json({"meta": kb})
+                        return
+                    self._send_json({"meta": None}, status=404)
+                    return
                 if item_id.startswith(indy_live.ID_PREFIX):
                     meta = INDY.meta(item_id) if indy_live.ENABLED else None
                 elif item_id.startswith(moka_live.ID_PREFIX):
@@ -1242,6 +1303,14 @@ class AddonHandler(BaseHTTPRequestHandler):
                 video_id = urllib.parse.unquote(parts[2])
                 if video_id.endswith(".json"):
                     video_id = video_id[:-5]
+                if video_id.startswith(moviesdoofree_live.ID_PREFIX):
+                    streams = MDO.streams(video_id) if moviesdoofree_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
+                if video_id.startswith(kicksball_live.ID_PREFIX):
+                    streams = KICKSBALL.streams(video_id) if kicksball_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
                 if video_id.startswith(indy_live.ID_PREFIX):
                     streams = INDY.streams(video_id) if indy_live.ENABLED else []
                     self._send_json({"streams": streams})
