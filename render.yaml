@@ -41,9 +41,9 @@ services:
         value: "1"
       - key: MDO_TTL
         value: "900"
-      - key: WP_TTL
+      - key: PROVIDER_TTL
         value: "600"
-      - key: WP_MAX_IFRAMES
+      - key: PROVIDER_MAX_IFRAMES
         value: "6"
 
       # --- NEW badge rules ---
