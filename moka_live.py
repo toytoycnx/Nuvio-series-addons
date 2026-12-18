@@ -139,6 +139,13 @@ class _TTLCache:
                     self._d.pop(k, None)
 
 
+def _released(ep: int) -> str:
+    """Synthetic, strictly increasing air date so players can order episodes
+    and find the next one (the site gives no real dates)."""
+    import datetime
+    return (datetime.date(2000, 1, 1) + datetime.timedelta(days=int(ep))).isoformat() + "T00:00:00.000Z"
+
+
 class MokaLive:
     def __init__(self) -> None:
         self._cache = _TTLCache()
@@ -312,6 +319,7 @@ class MokaLive:
                 "season": 1,
                 "episode": int(n),
                 "thumbnail": info["logo"],
+                "released": _released(n),
             }
             for n in sorted(eps, key=int)
         ]
@@ -446,6 +454,7 @@ class MokaLive:
             stream_ref = item.get("referer") or REFERER
             if stream_ref:
                 stream_obj["behaviorHints"] = {
+                    "bingeGroup": f"moka-{pid}-{item['label']}",
                     "notWebReady": True,
                     "proxyHeaders": {"request": {"Referer": stream_ref}},
                 }

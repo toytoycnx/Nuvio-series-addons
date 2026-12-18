@@ -26,6 +26,8 @@ import indy_live
 from indy_live import INDY
 import moka_live
 from moka_live import MOKA
+import moviedoofree_live
+from moviedoofree_live import MDO
 
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
@@ -51,8 +53,33 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.10.0"
+ADDON_VERSION = "1.11.0"
 ID_PREFIX = "m3u_"
+# MoviesDooFree live source. Its own catalog ids ("new", "action", ...) are
+# namespaced with this prefix in the manifest so they never clash with others.
+MDO_CAT_PREFIX = "mdo_"
+MDO_SEARCH_CATALOG_ID = "mdo_search"
+MDO_ID_RE = re.compile(r":\d+:\d+$")
+
+
+def is_mdo_id(value: str) -> bool:
+    return value.startswith(moviedoofree_live.ID_PREFIX)
+
+
+def mdo_catalog_key(catalog_id: str) -> str | None:
+    """Map a manifest catalog id to the internal MDO catalog key (or None)."""
+    if catalog_id == MDO_SEARCH_CATALOG_ID:
+        return "new"
+    if catalog_id.startswith(MDO_CAT_PREFIX):
+        key = catalog_id[len(MDO_CAT_PREFIX):]
+        if key in moviedoofree_live.CATALOG_PATHS:
+            return key
+    return None
+
+
+def mdo_poster_url(base_url: str, item_id: str) -> str:
+    # MDO ids contain the (decoded, often Thai) slug, so they must be quoted
+    return f"{base_url}/poster/{urllib.parse.quote(item_id, safe='')}.jpg"
 # Content types this addon answers to. "anime" is what the Indy catalog uses.
 VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE)
 # Also expose a search-only Indy/Moka catalog under "series" (some clients only
@@ -1027,6 +1054,24 @@ def build_manifest() -> dict[str, Any]:
                 search_only("series", moka_live.SEARCH_CATALOG_ID,
                             "Anime-Moka (ค้นหา)")
             )
+    mdo_catalogs = []
+    if moviedoofree_live.ENABLED:
+        for cid, _path, cname in moviedoofree_live.CATALOG_DEFS:
+            mdo_catalogs.append(
+                {
+                    "type": "movie",
+                    "id": MDO_CAT_PREFIX + cid,
+                    "name": cname,
+                    "extra": [
+                        {"name": "search", "isRequired": False},
+                        {"name": "skip", "isRequired": False},
+                    ],
+                    "extraSupported": ["search", "skip"],
+                }
+            )
+        mdo_catalogs.append(
+            search_only("movie", MDO_SEARCH_CATALOG_ID, "DooFree (ค้นหา)")
+        )
     m3u_search_catalogs = [
         search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),
         search_only("movie", "m3u_movies_search", "Movies VOD (ค้นหา)"),
@@ -1071,6 +1116,7 @@ def build_manifest() -> dict[str, Any]:
             *m3u_search_catalogs,
             *indy_catalogs,
             *moka_catalogs,
+            *mdo_catalogs,
         ],
     }
 
@@ -1168,16 +1214,24 @@ class AddonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json({"ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats()})
+            self._send_json({"ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats()})
             return
 
         if path.startswith("/poster/"):
             sid = urllib.parse.unquote(path[len("/poster/") :])
             if sid.endswith(".jpg"):
                 sid = sid[:-4]
-            if sid.startswith(indy_live.ID_PREFIX) or sid.startswith(moka_live.ID_PREFIX):
-                is_moka = sid.startswith(moka_live.ID_PREFIX)
-                logo = MOKA.poster_source(sid) if is_moka else INDY.poster_source(sid)
+            if (
+                is_mdo_id(sid)
+                or sid.startswith(indy_live.ID_PREFIX)
+                or sid.startswith(moka_live.ID_PREFIX)
+            ):
+                if is_mdo_id(sid):
+                    logo = MDO.poster_source(sid)
+                elif sid.startswith(moka_live.ID_PREFIX):
+                    logo = MOKA.poster_source(sid)
+                else:
+                    logo = INDY.poster_source(sid)
                 orig = fetch_original_poster(logo) if logo else None
                 if orig is not None:
                     img_bytes, ctype = orig
@@ -1281,6 +1335,17 @@ class AddonHandler(BaseHTTPRequestHandler):
                 skip = 0
 
             base_url = self._base_url()
+            mdo_key = mdo_catalog_key(catalog_id)
+            if mdo_key is not None:
+                live = (
+                    MDO.catalog(search, genre, skip, PAGE_SIZE, catalog_id=mdo_key)
+                    if moviedoofree_live.ENABLED else []
+                )
+                self._send_json(
+                    {"metas": [{**m, "type": "movie",
+                                "poster": mdo_poster_url(base_url, m["id"])} for m in live]}
+                )
+                return
             if catalog_id in indy_live.CATEGORY_BY_CATALOG:
                 live = (
                     INDY.catalog(search, None, skip, PAGE_SIZE,
@@ -1339,7 +1404,16 @@ class AddonHandler(BaseHTTPRequestHandler):
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
                     item_id = item_id[:-5]
-                if item_id.startswith(indy_live.ID_PREFIX):
+                if is_mdo_id(item_id):
+                    meta = MDO.meta(item_id) if moviedoofree_live.ENABLED else None
+                    if meta is not None:
+                        poster_url = mdo_poster_url(self._base_url(), item_id)
+                        self._send_json(
+                            {"meta": {**meta, "type": "movie",
+                                      "poster": poster_url, "background": poster_url}}
+                        )
+                        return
+                elif item_id.startswith(indy_live.ID_PREFIX):
                     meta = INDY.meta(item_id) if indy_live.ENABLED else None
                 elif item_id.startswith(moka_live.ID_PREFIX):
                     meta = MOKA.meta(item_id) if moka_live.ENABLED else None
@@ -1376,6 +1450,13 @@ class AddonHandler(BaseHTTPRequestHandler):
                 video_id = urllib.parse.unquote(parts[2])
                 if video_id.endswith(".json"):
                     video_id = video_id[:-5]
+                if is_mdo_id(video_id):
+                    # movies are requested by bare item id; MDO expects "<id>:1:1"
+                    if not MDO_ID_RE.search(video_id):
+                        video_id += ":1:1"
+                    streams = MDO.streams(video_id) if moviedoofree_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
                 if video_id.startswith(indy_live.ID_PREFIX):
                     streams = INDY.streams(video_id) if indy_live.ENABLED else []
                     self._send_json({"streams": streams})

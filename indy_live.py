@@ -100,6 +100,13 @@ class _TTLCache:
                     self._d.pop(k, None)
 
 
+def _released(ep: int) -> str:
+    """Synthetic, strictly increasing air date so players can order episodes
+    and find the next one (the site gives no real dates)."""
+    import datetime
+    return (datetime.date(2000, 1, 1) + datetime.timedelta(days=int(ep))).isoformat() + "T00:00:00.000Z"
+
+
 class IndyLive:
     def __init__(self) -> None:
         self._cache = _TTLCache()
@@ -232,7 +239,8 @@ class IndyLive:
             return None
         videos = [
             {"id": f"{item_id}:1:{n}", "title": f"ตอนที่ {n}", "season": 1,
-             "episode": int(n), "thumbnail": info["logo"]}
+             "episode": int(n), "thumbnail": info["logo"],
+             "released": _released(n)}
             for n in sorted(eps, key=int)
         ]
         return {
@@ -282,6 +290,7 @@ class IndyLive:
         }
         if REFERER:
             stream["behaviorHints"] = {
+                "bingeGroup": f"indy-{pid}",
                 "notWebReady": True,
                 "proxyHeaders": {"request": {"Referer": REFERER}},
             }
