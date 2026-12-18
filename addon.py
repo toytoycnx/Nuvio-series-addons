@@ -51,7 +51,7 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.8.0"
+ADDON_VERSION = "1.10.0"
 ID_PREFIX = "m3u_"
 # Content types this addon answers to. "anime" is what the Indy catalog uses.
 VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE)
@@ -611,6 +611,77 @@ def lookup_tmdb_poster(series_id: str, title: str, year: str | None) -> str | No
             pass
     return poster_url
 
+TMDB_GENRES = {
+    10759: "แอ็คชัน/ผจญภัย", 28: "แอ็คชัน", 12: "ผจญภัย", 16: "แอนิเมชัน", 35: "ตลก",
+    80: "อาชญากรรม", 99: "สารคดี", 18: "ดราม่า", 10751: "ครอบครัว", 10762: "เด็ก",
+    9648: "ลึกลับ", 10763: "ข่าว", 10764: "เรียลลิตี้", 10765: "ไซไฟ/แฟนตาซี",
+    14: "แฟนตาซี", 36: "ประวัติศาสตร์", 27: "สยองขวัญ", 10402: "ดนตรี",
+    10749: "โรแมนติก", 878: "ไซไฟ", 10770: "ทีวีมูฟวี่", 53: "ระทึกขวัญ",
+    10752: "สงคราม", 10768: "สงคราม/การเมือง", 37: "คาวบอย",
+}
+
+
+def lookup_tmdb_details(
+    item_id: str, title: str, year: str | None, media_type: str = "series"
+) -> dict[str, Any] | None:
+    """Poster, backdrop, overview, genres from TMDB (cached). Movies use
+    /search/movie, everything else /search/tv. Returns None if no key / no match."""
+    if not TMDB_API_KEY:
+        return None
+    kind = "movie" if media_type == "movie" else "tv"
+    cache_key = f"d:{kind}:{item_id}"
+    with _TMDB_LOCK:
+        if cache_key in _TMDB_CACHE:
+            return _TMDB_CACHE[cache_key] or None
+
+    query = clean_tmdb_query(title)
+    if not query:
+        return None
+    headers = {"User-Agent": "Nuvio-M3U-Addon/1.0"}
+    base_params: dict[str, str] = {"query": query, "language": "th-TH"}
+    if TMDB_API_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
+    else:
+        base_params["api_key"] = TMDB_API_KEY
+    year_key = "year" if kind == "movie" else "first_air_date_year"
+
+    def search(params: dict[str, str]) -> list[dict[str, Any]]:
+        url = f"https://api.themoviedb.org/3/search/{kind}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("results") or []
+
+    try:
+        params = dict(base_params)
+        if year:
+            params[year_key] = year
+        results = search(params)
+        if not results and year:
+            results = search(base_params)
+    except Exception:
+        return None  # network error: do not cache, try again next time
+
+    best = next((r for r in results if r.get("poster_path")), None)
+    details: dict[str, Any] = {}
+    if best:
+        details = {
+            "poster": f"https://image.tmdb.org/t/p/w500{best['poster_path']}",
+            "background": (
+                f"https://image.tmdb.org/t/p/w1280{best['backdrop_path']}"
+                if best.get("backdrop_path") else ""
+            ),
+            "overview": (best.get("overview") or "").strip(),
+            "genres": [TMDB_GENRES[g] for g in best.get("genre_ids", []) if g in TMDB_GENRES],
+        }
+    with _TMDB_LOCK:
+        _TMDB_CACHE[cache_key] = details
+        try:
+            with open(TMDB_CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(_TMDB_CACHE, f, ensure_ascii=False)
+        except OSError:
+            pass
+    return details or None
+
 
 def fetch_original_poster(poster_url: str) -> tuple[bytes, str] | None:
     """Fetch original tvg-logo with Referer header to bypass hotlink blocks."""
@@ -934,6 +1005,19 @@ def build_manifest() -> dict[str, Any]:
                 "extraSupported": ["genre", "search", "skip"],
             }
         )
+        for cat_id, cat_name, _wp_id in moka_live.CATEGORIES:
+            moka_catalogs.append(
+                {
+                    "type": moka_live.CONTENT_TYPE,
+                    "id": cat_id,
+                    "name": cat_name,
+                    "extra": [
+                        {"name": "search", "isRequired": False},
+                        {"name": "skip", "isRequired": False},
+                    ],
+                    "extraSupported": ["search", "skip"],
+                }
+            )
         moka_catalogs.append(
             search_only(moka_live.CONTENT_TYPE, moka_live.SEARCH_CATALOG_ID,
                         "Anime-Moka (ค้นหา)")
@@ -1126,7 +1210,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
 
-            tmdb_url = lookup_tmdb_poster(sid, meta["name"], meta.get("releaseInfo"))
+            tmdb_info = lookup_tmdb_details(
+                sid, meta["name"], meta.get("releaseInfo"), meta.get("type", "series")
+            )
+            tmdb_url = tmdb_info.get("poster") if tmdb_info else None
             if tmdb_url:
                 self.send_response(302)
                 self._send_cors_headers()
@@ -1213,6 +1300,17 @@ class AddonHandler(BaseHTTPRequestHandler):
                                 "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
                 )
                 return
+            if catalog_id in moka_live.CATEGORY_BY_CATALOG:
+                live = (
+                    MOKA.catalog(search, None, skip, PAGE_SIZE,
+                                 category=moka_live.CATEGORY_BY_CATALOG[catalog_id])
+                    if moka_live.ENABLED else []
+                )
+                self._send_json(
+                    {"metas": [{**m, "type": media_type,
+                                "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
+                )
+                return
             if catalog_id in (moka_live.CATALOG_ID, moka_live.SEARCH_CATALOG_ID):
                 live = MOKA.catalog(search, genre, skip, PAGE_SIZE) if moka_live.ENABLED else []
                 self._send_json(
@@ -1251,6 +1349,18 @@ class AddonHandler(BaseHTTPRequestHandler):
                     base_url = self._base_url()
                     poster_url = f"{base_url}/poster/{item_id}.jpg"
                     enriched = {**meta, "poster": poster_url, "background": poster_url}
+                    if not item_id.startswith((indy_live.ID_PREFIX, moka_live.ID_PREFIX)):
+                        td = lookup_tmdb_details(
+                            item_id, meta.get("name", ""), meta.get("releaseInfo"),
+                            meta.get("type") or media_type,
+                        )
+                        if td:
+                            if td.get("background"):
+                                enriched["background"] = td["background"]
+                            if td.get("overview"):
+                                enriched["description"] = td["overview"]
+                            if td.get("genres"):
+                                enriched["genres"] = td["genres"]
                     if item_id.startswith((indy_live.ID_PREFIX, moka_live.ID_PREFIX)):
                         enriched["type"] = media_type
                     self._send_json({"meta": enriched})
