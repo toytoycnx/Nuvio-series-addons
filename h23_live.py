@@ -61,6 +61,9 @@ class H23Live(WordPressProvider):
     LATEST_CATALOG_ID = LATEST_CATALOG_ID
     DEFAULT_LANG = DEFAULT_LANG
 
+    def _url_from_id(self, item_id: str) -> str:
+        return super()._url_from_id(item_id).rstrip("/")
+
     def _episode_links(self, soup: BeautifulSoup, page_url: str) -> dict[int, dict]:
         """ดึงรายการตอนจาก <select name='Sequel_select'> ของ 123-hdr.com"""
         eps: dict[int, dict] = {}
@@ -162,10 +165,13 @@ class H23Live(WordPressProvider):
                     full_if = urllib.parse.urljoin(page_url, iframe_src.strip())
                     if self._is_ad_url(full_if):
                         continue
-                    for media_url, ref in self._find_media(full_if, referer=page_url):
-                        if media_url not in seen_media:
-                            seen_media.add(media_url)
-                            out.append((label, media_url, ref))
+                    try:
+                        for media_url, ref in self._find_media(full_if, referer=page_url):
+                            if media_url not in seen_media:
+                                seen_media.add(media_url)
+                                out.append((label, media_url, ref))
+                    except Exception as sub_exc:
+                        self.last_error = f"H23 iframe {type(sub_exc).__name__} ({full_if}): {sub_exc}"
             except Exception as exc:
                 self.last_error = f"H23 AJAX {type(exc).__name__}: {exc}"
         return out

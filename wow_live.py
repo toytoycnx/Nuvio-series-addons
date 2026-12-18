@@ -58,6 +58,20 @@ class WowDramaLive(WordPressProvider):
     LATEST_CATALOG_ID = LATEST_CATALOG_ID
     DEFAULT_LANG = DEFAULT_LANG
 
+    def _get(self, url: str, referer: str | None = None) -> str | None:
+        hdr = {"Referer": referer or self.BASE + "/"}
+        try:
+            r = self._session().get(url, headers=hdr, timeout=15)
+            if r.status_code != 200:
+                self.last_error = f"HTTP {r.status_code}: {url}"
+                return None
+            if not r.encoding or r.encoding.lower() in ("iso-8859-1", "latin-1", "latin1"):
+                r.encoding = "utf-8"
+            return r.text
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return None
+
     def _parse_miru(self, html_text: str, soup: BeautifulSoup) -> dict[str, Any] | None:
         """แกะข้อมูลตอน, nonce, ajax url และเซิร์ฟเวอร์จาก Miru Player บนหน้า wow-drama.com"""
         btns = soup.select(".miru-ep-btn[data-ep-id]")
@@ -243,7 +257,11 @@ class WowDramaLive(WordPressProvider):
         if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
             item_id, season, ep = parts[0], int(parts[1]), int(parts[2])
         else:
-            item_id, season, ep = video_id, 1, 1
+            p2 = video_id.rsplit(":", 1)
+            if len(p2) == 2 and p2[1].isdigit():
+                item_id, season, ep = p2[0], 1, int(p2[1])
+            else:
+                item_id, season, ep = video_id, 1, 1
 
         info = self._info(item_id)
         if not info:

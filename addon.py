@@ -43,6 +43,8 @@ import h23_live
 from h23_live import H23
 import wow_live
 from wow_live import WOW
+import serie_day_live
+from serie_day_live import SDAY
 
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
@@ -68,7 +70,7 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.15.1"
+ADDON_VERSION = "1.16.0"
 ID_PREFIX = "m3u_"
 # MoviesDooFree live source. Its own catalog ids ("new", "action", ...) are
 # namespaced with this prefix in the manifest so they never clash with others.
@@ -77,10 +79,10 @@ MDO_SEARCH_CATALOG_ID = "mdo_search"
 MDO_ID_RE = re.compile(r":\d+:\d+$")
 
 # WordPress live sources (123-hdr.com / wow-drama.com)
-WP_PROVIDERS = ((h23_live, H23), (wow_live, WOW))
+WP_PROVIDERS = ((h23_live, H23), (wow_live, WOW), (serie_day_live, SDAY))
 WP_PAGE_SIZE = int(os.environ.get("WP_PAGE_SIZE", "40"))
 LIVE_ID_PREFIXES = (indy_live.ID_PREFIX, moka_live.ID_PREFIX,
-                    h23_live.ID_PREFIX, wow_live.ID_PREFIX)
+                    h23_live.ID_PREFIX, wow_live.ID_PREFIX, serie_day_live.ID_PREFIX)
 
 
 def wp_provider_by_id(item_id: str):
@@ -965,7 +967,19 @@ def lookup_extra_poster(
 # per-category rows. Titles that are new / got a new episode get a small NEW badge.
 # ---------------------------------------------------------------------------
 LANG_ALL, LANG_DUB, LANG_SUB = "ทั้งหมด", "พากย์ไทย", "ซับไทย"
-# (catalog id, display name, WordPress category id on Indy/Moka, language)
+# แยกแหล่ง Indy และ Moka ออกจากกัน แหล่งละ 3 แถว (ทั้งหมด / พากย์ไทย / ซับไทย)
+INDY_ROWS = [
+    ("indy_all", f"Indy {LANG_ALL}", None, None),
+    ("indy_dub", f"Indy {LANG_DUB}", 286, LANG_DUB),
+    ("indy_sub", f"Indy {LANG_SUB}", 287, LANG_SUB),
+]
+MOKA_ROWS = [
+    ("moka_all", f"Moka {LANG_ALL}", None, None),
+    ("moka_dub", f"Moka {LANG_DUB}", 286, LANG_DUB),
+    ("moka_sub", f"Moka {LANG_SUB}", 287, LANG_SUB),
+]
+INDY_ROW_BY_ID = {cid: (wp, lang) for cid, _n, wp, lang in INDY_ROWS}
+MOKA_ROW_BY_ID = {cid: (wp, lang) for cid, _n, wp, lang in MOKA_ROWS}
 ANIME_ROWS = [
     ("anime_all", LANG_ALL, None, None),
     ("anime_dub", LANG_DUB, 286, LANG_DUB),
@@ -1221,8 +1235,8 @@ def build_manifest() -> dict[str, Any]:
 
     home_catalogs: list[dict[str, Any]] = []
     merged_search_catalogs: list[dict[str, Any]] = []
-    if indy_live.ENABLED or moka_live.ENABLED:
-        for cat_id, cat_name, _wp, _lang in ANIME_ROWS:
+    if indy_live.ENABLED:
+        for cat_id, cat_name, _wp, _lang in INDY_ROWS:
             home_catalogs.append(
                 {
                     "type": ROW_TYPE,
@@ -1235,9 +1249,26 @@ def build_manifest() -> dict[str, Any]:
                     "extraSupported": ["search", "skip"],
                 }
             )
-        merged_search_catalogs.append(search_only(ROW_TYPE, ANIME_SEARCH_ID, "ค้นหา (อนิเมะ/ซีรีส์)"))
+        merged_search_catalogs.append(search_only(ROW_TYPE, indy_live.SEARCH_CATALOG_ID, "Indy Anime (ค้นหา)"))
         if SEARCH_ALSO_SERIES and ROW_TYPE != "series":
-            merged_search_catalogs.append(search_only("series", ANIME_SEARCH_ID, "ค้นหา (อนิเมะ/ซีรีส์)"))
+            merged_search_catalogs.append(search_only("series", indy_live.SEARCH_CATALOG_ID, "Indy Anime (ค้นหา)"))
+    if moka_live.ENABLED:
+        for cat_id, cat_name, _wp, _lang in MOKA_ROWS:
+            home_catalogs.append(
+                {
+                    "type": ROW_TYPE,
+                    "id": cat_id,
+                    "name": cat_name,
+                    "extra": [
+                        {"name": "search", "isRequired": False},
+                        {"name": "skip", "isRequired": False},
+                    ],
+                    "extraSupported": ["search", "skip"],
+                }
+            )
+        merged_search_catalogs.append(search_only(ROW_TYPE, moka_live.SEARCH_CATALOG_ID, "Anime-Moka (ค้นหา)"))
+        if MOKA_SEARCH_ALSO_SERIES and ROW_TYPE != "series":
+            merged_search_catalogs.append(search_only("series", moka_live.SEARCH_CATALOG_ID, "Anime-Moka (ค้นหา)"))
     # Series type: WOW Drama / 123HD / DooFree, one row per site category
     series_catalogs: list[dict[str, Any]] = []
     extra_search_catalogs: list[dict[str, Any]] = []
@@ -1404,7 +1435,7 @@ class AddonHandler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send_json({
                 "ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats(),
-                "h23": H23.stats(), "wow": WOW.stats(),
+                "h23": H23.stats(), "wow": WOW.stats(), "sday": SDAY.stats(),
             })
             return
 
@@ -1545,11 +1576,29 @@ class AddonHandler(BaseHTTPRequestHandler):
                                 + ("?n=1" if m["id"] in recent else "")} for m in live]}
                 )
                 return
-            if (
-                catalog_id in ROW_BY_ID
-                or catalog_id == ANIME_SEARCH_ID
-                or catalog_id in LEGACY_SEARCH_IDS
-            ):
+            if catalog_id in INDY_ROW_BY_ID:
+                wp_cat, _row_lang = INDY_ROW_BY_ID[catalog_id]
+                live = _fetch_rest(INDY, search, wp_cat, skip, PAGE_SIZE) if indy_live.ENABLED else []
+                items = []
+                for m in live:
+                    new = m.pop("_new", False)
+                    flag = "?n=1" if new else ""
+                    items.append({**m, "type": media_type,
+                                  "poster": f"{base_url}/poster/{m['id']}.jpg" + flag})
+                self._send_json({"metas": items})
+                return
+            if catalog_id in MOKA_ROW_BY_ID:
+                wp_cat, _row_lang = MOKA_ROW_BY_ID[catalog_id]
+                live = _fetch_rest(MOKA, search, wp_cat, skip, PAGE_SIZE) if moka_live.ENABLED else []
+                items = []
+                for m in live:
+                    new = m.pop("_new", False)
+                    flag = "?n=1" if new else ""
+                    items.append({**m, "type": media_type,
+                                  "poster": f"{base_url}/poster/{m['id']}.jpg" + flag})
+                self._send_json({"metas": items})
+                return
+            if catalog_id in ROW_BY_ID or catalog_id == ANIME_SEARCH_ID:
                 wp_cat, row_lang = ROW_BY_ID.get(catalog_id, (None, None))
                 live = merged_anime(search, wp_cat, row_lang, skip)
                 items = []
