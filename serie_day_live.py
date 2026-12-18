@@ -1,9 +1,10 @@
-"""serie_day_live.py — ดึงข้อมูลสดจาก seriesdays.com (รองรับ #ais-episodes JSON)"""
+"""serie_day_live.py — SeriesDays WordPress provider with MVSHD Play Token support."""
 from __future__ import annotations
 
 import json
 import os
 import re
+import urllib.parse
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -45,6 +46,12 @@ PATH_OVERRIDES = {
 LATEST_CATALOG_ID = "sday_new"
 DEFAULT_LANG = os.environ.get("SDAY_DEFAULT_LANG", "").strip()
 
+# The player currently uses this public MVSHD embed host. Keep it configurable
+# because SeriesDays may rotate the embed host in the future.
+MVSHD_HOST_SUFFIX = os.environ.get("SDAY_MVSHD_HOST_SUFFIX", "mvshd.com").lower()
+PARENT_ORIGIN = urllib.parse.urlsplit(BASE)
+PARENT_ORIGIN = f"{PARENT_ORIGIN.scheme}://{PARENT_ORIGIN.netloc}"
+
 
 class SeriesDaysLive(WordPressProvider):
     NAME = NAME
@@ -62,7 +69,7 @@ class SeriesDaysLive(WordPressProvider):
         try:
             r = self._session().get(url, headers=hdr, timeout=15)
             if r.status_code != 200:
-                self.last_error = f"HTTP {r.status_code}: {url}"
+                self.last_error = f"HTTP {r.status_code}: {urllib.parse.urlsplit(url).netloc}"
                 return None
             if not r.encoding or r.encoding.lower() in ("iso-8859-1", "latin-1", "latin1"):
                 r.encoding = "utf-8"
@@ -159,6 +166,79 @@ class SeriesDaysLive(WordPressProvider):
         self.cache.put(key, meta)
         return meta
 
+    @staticmethod
+    def _is_mvshd_embed(embed_url: str) -> bool:
+        try:
+            host = (urllib.parse.urlsplit(embed_url).hostname or "").lower()
+            return host == MVSHD_HOST_SUFFIX or host.endswith("." + MVSHD_HOST_SUFFIX)
+        except ValueError:
+            return False
+
+    def _resolve_mvshd(self, embed_url: str, parent_page: str) -> list[tuple[str, str]]:
+        """Resolve a public MVSHD embed through its documented-in-page play-token flow."""
+        parsed = urllib.parse.urlsplit(embed_url)
+        match = re.search(
+            r"/(?:#/)?embed/([0-9a-fA-F-]{36})(?:[/?#]|$)",
+            parsed.path + ("#" + parsed.fragment if parsed.fragment else ""),
+        )
+        # MVSHD commonly stores the UUID after #/embed/<uuid>.
+        if not match:
+            match = re.search(r"(?:^|/)embed/([0-9a-fA-F-]{36})(?:[/?#]|$)", embed_url)
+        if not match:
+            self.last_error = "MVSHD embed UUID not found"
+            return []
+
+        uuid = match.group(1)
+        embed_origin = f"{parsed.scheme}://{parsed.netloc}"
+        api_url = urllib.parse.urljoin(embed_origin + "/", f"api/play-token/{uuid}")
+        parent_parts = urllib.parse.urlsplit(parent_page or self.BASE + "/")
+        parent_origin = f"{parent_parts.scheme}://{parent_parts.netloc}"
+
+        headers = {
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Referer": embed_url,
+            "Origin": embed_origin,
+            "x-embed-referrer": parent_origin,
+        }
+        payload = {
+            "referrer": parent_origin,
+            "origin": parent_origin,
+            "href": embed_url,
+        }
+
+        try:
+            response = self._session().post(
+                api_url, headers=headers, json=payload, timeout=20
+            )
+            if response.status_code != 200:
+                self.last_error = f"MVSHD play-token HTTP {response.status_code}"
+                return []
+            data = response.json()
+        except Exception as exc:
+            self.last_error = f"MVSHD play-token {type(exc).__name__}: {exc}"
+            return []
+
+        if not isinstance(data, dict):
+            self.last_error = "MVSHD play-token returned invalid JSON"
+            return []
+
+        raw_stream = data.get("streamUrl") or data.get("r2Url")
+        if not isinstance(raw_stream, str) or not raw_stream.strip():
+            self.last_error = "MVSHD play-token response has no stream URL"
+            return []
+
+        stream_url = urllib.parse.urljoin(embed_origin + "/", raw_stream.strip())
+        stream_parts = urllib.parse.urlsplit(stream_url)
+        if stream_parts.scheme not in ("http", "https") or not stream_parts.netloc:
+            self.last_error = "MVSHD returned an invalid stream URL"
+            return []
+
+        # The API's URL is a manifest endpoint. The signed token is already in
+        # its query string; do not log or expose it in diagnostics.
+        return [(stream_url, embed_url)]
+
     def streams(self, video_id: str) -> list[dict]:
         key = ("streams", video_id)
         cached = self.cache.get(key, STREAM_TTL)
@@ -192,25 +272,33 @@ class SeriesDaysLive(WordPressProvider):
         for src in ep_entry.get("sources") or []:
             label = src["label"]
             embed_url = src["url"]
-            try:
-                media_list = self._find_media(embed_url, referer=info["url"])
-            except Exception as exc:
-                self.last_error = f"SDay embed {type(exc).__name__}: {exc}"
-                media_list = []
+            if self._is_mvshd_embed(embed_url):
+                media_list = self._resolve_mvshd(embed_url, info["url"])
+            else:
+                try:
+                    media_list = self._find_media(embed_url, referer=info["url"])
+                except Exception as exc:
+                    self.last_error = f"SDay embed {type(exc).__name__}: {exc}"
+                    media_list = []
+
             for media_url, referer in media_list:
                 if media_url in seen_urls:
                     continue
                 seen_urls.add(media_url)
                 q = QUALITY_RE.search(media_url)
-                quality = f"{q.group(1)}p" if q else ("HLS" if ".m3u8" in media_url.lower() else "MP4")
-                result.append(
-                    {
-                        "name": f"{self.NAME}\n{label} ({quality})",
-                        "title": f"{info['name']} - {ep_entry['title']}",
-                        "url": media_url,
-                        "behaviorHints": self._stream_hints(referer, f"{self.ID_PREFIX}{label}-{quality}"),
-                    }
+                quality = f"{q.group(1)}p" if q else (
+                    "HLS" if ".m3u8" in media_url.lower()
+                    or "/manifest" in urllib.parse.urlsplit(media_url).path.lower()
+                    else "MP4"
                 )
+                result.append({
+                    "name": f"{self.NAME}\n{label} ({quality})",
+                    "title": f"{info['name']} - {ep_entry['title']}",
+                    "url": media_url,
+                    "behaviorHints": self._stream_hints(
+                        referer, f"{self.ID_PREFIX}{label}-{quality}"
+                    ),
+                })
 
         if result:
             self.cache.put(key, result)
