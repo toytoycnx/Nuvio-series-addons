@@ -40,6 +40,19 @@ CONTENT_TYPE = os.environ.get("MOKA_TYPE", "anime")
 ID_PREFIX = "m3u_moka_"
 CATALOG_ID = "moka_anime_new"
 SEARCH_CATALOG_ID = "moka_anime_search"
+
+# One home-screen row per WordPress category on anime-moka.com:
+# (catalog id, display name, WordPress category id)
+CATEGORIES = [
+    ("moka_cat_286", "Moka อนิเมะพากย์ไทย", 286),
+    ("moka_cat_287", "Moka อนิเมะซับไทย", 287),
+    ("moka_cat_7150", "Moka อนิเมะมาใหม่ 2023", 7150),
+    ("moka_cat_292", "Moka อนิเมะจีน", 292),
+    ("moka_cat_289", "Moka อนิเมะจบแล้ว", 289),
+    ("moka_cat_290", "Moka อนิเมะยังไม่จบ", 290),
+    ("moka_cat_291", "Moka เดอะมูฟวี่", 291),
+]
+CATEGORY_BY_CATALOG = {cid: wid for cid, _name, wid in CATEGORIES}
 # anime-moka.com does not expose jetpack_featured_media_url; use _embed=wp:featuredmedia instead.
 SEARCH_FIELDS = "id,link,title,modified_gmt,_links,_embedded"
 
@@ -174,7 +187,7 @@ class MokaLive:
         return info
 
     def _fetch_posts(
-        self, page: int, page_size: int, search: str
+        self, page: int, page_size: int, search: str, category: int | None = None
     ) -> list[dict[str, Any]] | None:
         q: dict[str, Any] = {
             "per_page": page_size,
@@ -182,6 +195,8 @@ class MokaLive:
             "_embed": "wp:featuredmedia",
             "_fields": SEARCH_FIELDS,
         }
+        if category:
+            q["categories"] = category
         if search:
             q.update({"search": search, "orderby": "relevance"})
         else:
@@ -194,16 +209,17 @@ class MokaLive:
         return data if isinstance(data, list) else None
 
     def catalog(
-        self, search: str | None, genre: str | None, skip: int, page_size: int
+        self, search: str | None, genre: str | None, skip: int, page_size: int,
+        category: int | None = None,
     ) -> list[dict[str, Any]]:
         page = skip // page_size + 1
         term = re.sub(r"\s+", " ", (search or "").strip())
-        key = ("cat", page, page_size, term.lower())
+        key = ("cat", page, page_size, term.lower(), category)
         posts = self._cache.get(key, TTL_CATALOG)
         if posts is None:
-            posts = self._fetch_posts(page, page_size, term)
+            posts = self._fetch_posts(page, page_size, term, category)
             if posts == [] and term and " " in term and page == 1:
-                posts = self._fetch_posts(page, page_size, max(term.split(), key=len))
+                posts = self._fetch_posts(page, page_size, max(term.split(), key=len), category)
             if posts is None:  # fall back to stale data if the site hiccups
                 posts = self._cache.get(key, 0, allow_stale=True) or []
             else:

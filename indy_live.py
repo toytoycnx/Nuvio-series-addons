@@ -43,6 +43,19 @@ CATALOG_ID = "indy_anime_new"
 SEARCH_CATALOG_ID = "indy_anime_search"
 SEARCH_FIELDS = "id,link,title,modified_gmt,jetpack_featured_media_url"
 
+# One home-screen row per WordPress category on indy-anime.net:
+# (catalog id, display name, WordPress category id)
+CATEGORIES = [
+    ("indy_cat_286", "Indy อนิเมะพากย์ไทย", 286),
+    ("indy_cat_287", "Indy อนิเมะซับไทย", 287),
+    ("indy_cat_292", "Indy อนิเมะจีน", 292),
+    ("indy_cat_289", "Indy อนิเมะจบแล้ว", 289),
+    ("indy_cat_290", "Indy อนิเมะยังไม่จบ", 290),
+    ("indy_cat_3736", "Indy อนิเมะเก่า", 3736),
+    ("indy_cat_291", "Indy เดอะมูฟวี่", 291),
+]
+CATEGORY_BY_CATALOG = {cid: wid for cid, _name, wid in CATEGORIES}
+
 RE_EP = re.compile(
     r'<li[^>]*class="mvp"[^>]*>\s*<a href="([^"]+)"[\s\S]*?<span class="ep-num">\s*([\d.]+)\s*</span>')
 RE_IFRAME = re.compile(r'<iframe[^>]+id="indyiframe"[^>]+src="([^"]+)"', re.I)
@@ -131,8 +144,11 @@ class IndyLive:
             self._posts[pid] = info
         return info
 
-    def _fetch_posts(self, page: int, page_size: int, search: str) -> list[dict[str, Any]] | None:
+    def _fetch_posts(self, page: int, page_size: int, search: str,
+                     category: int | None = None) -> list[dict[str, Any]] | None:
         q = {"per_page": page_size, "page": page, "_fields": SEARCH_FIELDS}
+        if category:
+            q["categories"] = category
         if search:
             q.update({"search": search, "orderby": "relevance"})
         else:
@@ -145,16 +161,16 @@ class IndyLive:
         return data if isinstance(data, list) else None
 
     def catalog(self, search: str | None, genre: str | None, skip: int,
-                page_size: int) -> list[dict[str, Any]]:
+                page_size: int, category: int | None = None) -> list[dict[str, Any]]:
         page = skip // page_size + 1
         term = re.sub(r"\s+", " ", (search or "").strip())
-        key = ("cat", page, page_size, term.lower())
+        key = ("cat", page, page_size, term.lower(), category)
         posts = self._cache.get(key, TTL_CATALOG)
         if posts is None:
-            posts = self._fetch_posts(page, page_size, term)
+            posts = self._fetch_posts(page, page_size, term, category)
             if posts == [] and term and " " in term and page == 1:
                 # multi-word query found nothing: try the longest single word
-                posts = self._fetch_posts(page, page_size, max(term.split(), key=len))
+                posts = self._fetch_posts(page, page_size, max(term.split(), key=len), category)
             if posts is None:   # fall back to stale data if the site hiccups
                 posts = self._cache.get(key, 0, allow_stale=True) or []
             else:
