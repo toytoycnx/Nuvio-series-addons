@@ -28,7 +28,7 @@ MAX_PAGES = max(1, int(os.environ.get("PROVIDER_MAX_PAGES", "3")))
 MAX_IFRAMES = max(0, int(os.environ.get("PROVIDER_MAX_IFRAMES", "4")))
 
 EP_RE = re.compile(r"(?:ตอนที่|ตอน|\bep(?:isode)?)[\s._\-]*(\d{1,4})", re.I)
-MEDIA_RE = re.compile(r"https?://[^\s\"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s\"'<>\\]*)?", re.I)
+MEDIA_RE = re.compile(r"(?:https?:)?//[^\s\"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s\"'<>\\]*)?", re.I)
 QUALITY_RE = re.compile(r"(?<!\d)(2160|1440|1080|720|480|360)(?:p|(?!\d))", re.I)
 
 SKIP_PATH_PARTS = ("/tag/", "/page/", "/wp-content/", "/wp-admin/", "/wp-json/",
@@ -247,7 +247,8 @@ class WordPressProvider:
     def _img_src(img, base: str) -> str:
         if img is None:
             return ""
-        for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+        for attr in ("data-src", "data-lazy-src", "data-original", "data-lazy",
+                     "data-wpfc-original-src", "src"):
             v = (img.get(attr) or "").strip()
             if v and not v.startswith("data:"):
                 return urllib.parse.urljoin(base, v)
@@ -469,7 +470,11 @@ class WordPressProvider:
             return []
         text = html.unescape(body.replace("\\/", "/"))
         ref_origin = self._origin(url) + "/"
-        found = [(m, ref_origin) for m in MEDIA_RE.findall(text) if not self._is_ad_url(m)]
+        found = []
+        for m in MEDIA_RE.findall(text):
+            full_m = ("https:" + m) if m.startswith("//") else m
+            if not self._is_ad_url(full_m):
+                found.append((full_m, ref_origin))
         soup = BeautifulSoup(body, "html.parser")
         for tag in soup.select("video source[src], video[src]"):
             src = (tag.get("src") or "").strip()
