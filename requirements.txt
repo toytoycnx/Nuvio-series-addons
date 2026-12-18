@@ -1,3 +1,5 @@
-# Required by moviedoofree_live.py (HTML scraping)
+# Required by moviedoofree_live.py / wp_live_base.py (HTML scraping)
 requests
 beautifulsoup4
+# Draws the NEW badge on covers
+Pillow

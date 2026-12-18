@@ -217,7 +217,7 @@ class MokaLive:
 
     def catalog(
         self, search: str | None, genre: str | None, skip: int, page_size: int,
-        category: int | None = None,
+        category: int | None = None, with_modified: bool = False,
     ) -> list[dict[str, Any]]:
         page = skip // page_size + 1
         term = re.sub(r"\s+", " ", (search or "").strip())
@@ -236,13 +236,16 @@ class MokaLive:
             info = self._remember(p)
             if genre in ("พากย์ไทย", "ซับไทย") and genre not in info["title"]:
                 continue
-            metas.append({
+            meta = {
                 "id": ID_PREFIX + info["pid"],
                 "type": CONTENT_TYPE,
                 "name": info["name"],
                 "poster": info["logo"],
                 "posterShape": "poster",
-            })
+            }
+            if with_modified:  # used by addon.py to decide the NEW badge
+                meta["_modified"] = info["modified"]
+            metas.append(meta)
         return metas
 
     # ---------- meta ----------

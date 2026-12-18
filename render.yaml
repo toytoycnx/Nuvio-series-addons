@@ -25,5 +25,15 @@ services:
         value: "1"
       - key: MOKA_TTL          # seconds to cache the catalog (new series show up within this time)
         value: "300"
+      # --- 3 home rows: NEW badge rules ---
+      - key: NEW_DAYS         # Indy/Moka: updated within N days -> NEW badge
+        value: "3"
+      - key: WP_NEW_COUNT     # 123HD/WOW: first N titles of the home page -> NEW badge
+        value: "20"
+      # --- optional: if a whole site is Thai-dub or Thai-sub, set it here ---
+      # - key: WOW_DEFAULT_LANG
+      #   value: ซับไทย
+      # - key: H23_DEFAULT_LANG
+      #   value: พากย์ไทย
       - key: TMDB_API_KEY
         sync: false   # ใส่ค่าเองในหน้า Render (ไม่ต้องเก็บในเรโป)

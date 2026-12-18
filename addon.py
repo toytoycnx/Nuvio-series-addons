@@ -8,6 +8,7 @@ behaviorHints.proxyHeaders.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import difflib
@@ -19,8 +20,16 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from itertools import zip_longest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # badge is skipped if Pillow is missing
+    Image = None
 
 import indy_live
 from indy_live import INDY
@@ -28,6 +37,10 @@ import moka_live
 from moka_live import MOKA
 import moviedoofree_live
 from moviedoofree_live import MDO
+import h23_live
+from h23_live import H23
+import wow_live
+from wow_live import WOW
 
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
@@ -53,13 +66,33 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.11.0"
+ADDON_VERSION = "1.13.0"
 ID_PREFIX = "m3u_"
 # MoviesDooFree live source. Its own catalog ids ("new", "action", ...) are
 # namespaced with this prefix in the manifest so they never clash with others.
 MDO_CAT_PREFIX = "mdo_"
 MDO_SEARCH_CATALOG_ID = "mdo_search"
 MDO_ID_RE = re.compile(r":\d+:\d+$")
+
+# WordPress live sources (123-hdr.com / wow-drama.com)
+WP_PROVIDERS = ((h23_live, H23), (wow_live, WOW))
+WP_PAGE_SIZE = int(os.environ.get("WP_PAGE_SIZE", "40"))
+LIVE_ID_PREFIXES = (indy_live.ID_PREFIX, moka_live.ID_PREFIX,
+                    h23_live.ID_PREFIX, wow_live.ID_PREFIX)
+
+
+def wp_provider_by_id(item_id: str):
+    for mod, prov in WP_PROVIDERS:
+        if item_id.startswith(mod.ID_PREFIX):
+            return mod, prov
+    return None, None
+
+
+def wp_provider_by_catalog(catalog_id: str):
+    for mod, prov in WP_PROVIDERS:
+        if catalog_id in mod.CATALOG_IDS or catalog_id == mod.SEARCH_CATALOG_ID:
+            return mod, prov
+    return None, None
 
 
 def is_mdo_id(value: str) -> bool:
@@ -924,6 +957,160 @@ def lookup_extra_poster(
     return best_url
 
 
+# ---------------------------------------------------------------------------
+# Home screen: only 3 rows (NEW / Thai dub / Thai sub). Each row is merged from
+# every live source: Indy + Moka (WordPress API) and 123HD + WOW Drama (scraped).
+# ---------------------------------------------------------------------------
+LANG_DUB, LANG_SUB = "พากย์ไทย", "ซับไทย"
+# (catalog id, display name, WordPress category id on Indy/Moka, language filter)
+ANIME_ROWS = [
+    ("anime_new", "มาใหม่", None, None),
+    ("anime_dub", LANG_DUB, 286, LANG_DUB),
+    ("anime_sub", LANG_SUB, 287, LANG_SUB),
+]
+ROW_BY_ID = {cid: (wp, lang) for cid, _n, wp, lang in ANIME_ROWS}
+ANIME_SEARCH_ID = "anime_search"
+# The 3 rows (and the merged search) use this type. "series" works in every client.
+ROW_TYPE = os.environ.get("ROW_TYPE", "series")
+# Old per-source search ids are answered from the merged search
+LEGACY_SEARCH_IDS = (indy_live.SEARCH_CATALOG_ID, moka_live.SEARCH_CATALOG_ID)
+# Indy/Moka: updated within this many days -> NEW badge on the cover
+NEW_DAYS = float(os.environ.get("NEW_DAYS", "3"))
+# 123HD/WOW have no dates: the first N titles of the site's newest list are "new"
+WP_NEW_COUNT = int(os.environ.get("WP_NEW_COUNT", "20"))
+
+
+def is_new(modified: str) -> bool:
+    """True if the WordPress post was created/updated (new episode) recently."""
+    if not modified:
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(modified.replace("Z", ""))
+    except ValueError:
+        return False
+    dt = dt.replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - dt
+    return age <= datetime.timedelta(days=NEW_DAYS)
+
+
+def _fetch_rest(src: Any, search: str | None, wp_category: int | None,
+                sub_skip: int, per: int) -> list[dict[str, Any]]:
+    metas = src.catalog(search, None, sub_skip, per, category=wp_category, with_modified=True)
+    for m in metas:
+        m["_new"] = is_new(m.pop("_modified", ""))
+    return metas
+
+
+def _fetch_scraped(mod: Any, prov: Any, search: str | None, lang: str | None,
+                   sub_skip: int, per: int) -> list[dict[str, Any]]:
+    cid = mod.SEARCH_CATALOG_ID if search else mod.LATEST_CATALOG_ID
+    metas = prov.catalog(search, None, sub_skip, per, catalog_id=cid, type_hint="series")
+    try:
+        recent = prov.recent_ids(mod.LATEST_CATALOG_ID, WP_NEW_COUNT)
+    except Exception:
+        recent = set()
+    out = []
+    for m in metas:
+        if lang and (indy_live.lang_of(m["name"]) or mod.DEFAULT_LANG) != lang:
+            continue
+        m["_new"] = m["id"] in recent
+        out.append(m)
+    return out
+
+
+def merged_anime(search: str | None, wp_category: int | None, lang: str | None,
+                 skip: int) -> list[dict[str, Any]]:
+    """One list built from all live sources, round-robin (each is newest first)."""
+    jobs: list[Any] = []
+    if indy_live.ENABLED:
+        jobs.append(lambda ps, n: _fetch_rest(INDY, search, wp_category, ps, n))
+    if moka_live.ENABLED:
+        jobs.append(lambda ps, n: _fetch_rest(MOKA, search, wp_category, ps, n))
+    for mod, prov in WP_PROVIDERS:
+        if mod.ENABLED:
+            jobs.append(lambda ps, n, mod=mod, prov=prov: _fetch_scraped(mod, prov, search, lang, ps, n))
+    if not jobs:
+        return []
+    per = max(1, PAGE_SIZE // len(jobs))
+    # round so a client skip a bit below a page boundary (after dedupe) still
+    # lands on the next upstream page instead of repeating the same one
+    page_idx = (skip + PAGE_SIZE // 2) // PAGE_SIZE
+    sub_skip = page_idx * per
+
+    def run(job: Any) -> list[dict[str, Any]]:
+        try:
+            return job(sub_skip, per)
+        except Exception as exc:  # one broken site must not empty the row
+            print(f"[Anime] source error: {type(exc).__name__}: {exc}")
+            return []
+
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        lists = list(pool.map(run, jobs))
+
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for group in zip_longest(*lists):
+        for m in group:
+            if not m:
+                continue
+            key = " ".join(m["name"].split()).casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(m)
+    return out
+
+
+_BADGE_CACHE: dict[str, tuple[bytes, str]] = {}
+
+
+def _badge_font(size: int) -> Any:
+    for name in ("DejaVuSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def add_new_badge(sid: str, data: bytes, ctype: str) -> tuple[bytes, str]:
+    """Draw a red NEW label on the top-left corner of a poster."""
+    if Image is None:
+        return data, ctype
+    hit = _BADGE_CACHE.get(sid)
+    if hit:
+        return hit
+    try:
+        img = Image.open(BytesIO(data)).convert("RGB")
+        w, _h = img.size
+        draw = ImageDraw.Draw(img)
+        fsize = max(14, int(w * 0.13))
+        font = _badge_font(fsize)
+        text = "NEW"
+        l, t, r, b = draw.textbbox((0, 0), text, font=font)
+        tw, th = r - l, b - t
+        padx, pady = int(fsize * 0.45), int(fsize * 0.30)
+        m = int(w * 0.04)
+        draw.rounded_rectangle(
+            (m, m, m + tw + 2 * padx, m + th + 2 * pady),
+            radius=int(fsize * 0.30), fill=(229, 9, 20),
+        )
+        draw.text((m + padx - l, m + pady - t), text, font=font, fill=(255, 255, 255))
+        out = BytesIO()
+        img.save(out, "JPEG", quality=88)
+        result = (out.getvalue(), "image/jpeg")
+    except Exception as exc:
+        print(f"[Badge] failed for {sid}: {exc}")
+        return data, ctype
+    if len(_BADGE_CACHE) > 300:
+        _BADGE_CACHE.clear()
+    _BADGE_CACHE[sid] = result
+    return result
+
+
 STORE = PlaylistStore()
 
 
@@ -978,26 +1165,14 @@ def build_manifest() -> dict[str, Any]:
             "extraRequired": ["search"],
         }
 
-    indy_catalogs = []
-    if indy_live.ENABLED:
-        indy_catalogs.append(
-            {
-                "type": indy_live.CONTENT_TYPE,
-                "id": indy_live.CATALOG_ID,
-                "name": "Indy Anime (สดจากเว็บ)",
-                "extra": [
-                    {"name": "genre", "isRequired": False,
-                     "options": ["พากย์ไทย", "ซับไทย"]},
-                    {"name": "search", "isRequired": False},
-                    {"name": "skip", "isRequired": False},
-                ],
-                "extraSupported": ["genre", "search", "skip"],
-            }
-        )
-        for cat_id, cat_name, _wp_id in indy_live.CATEGORIES:
-            indy_catalogs.append(
+    home_catalogs: list[dict[str, Any]] = []
+    merged_search_catalogs: list[dict[str, Any]] = []
+    if any(on for on in (indy_live.ENABLED, moka_live.ENABLED,
+                         *(mod.ENABLED for mod, _p in WP_PROVIDERS))):
+        for cat_id, cat_name, _wp, _lang in ANIME_ROWS:
+            home_catalogs.append(
                 {
-                    "type": indy_live.CONTENT_TYPE,
+                    "type": ROW_TYPE,
                     "id": cat_id,
                     "name": cat_name,
                     "extra": [
@@ -1007,71 +1182,19 @@ def build_manifest() -> dict[str, Any]:
                     "extraSupported": ["search", "skip"],
                 }
             )
-        indy_catalogs.append(
-            search_only(indy_live.CONTENT_TYPE, indy_live.SEARCH_CATALOG_ID,
-                        "Indy Anime (ค้นหา)")
-        )
-        if SEARCH_ALSO_SERIES and indy_live.CONTENT_TYPE != "series":
-            indy_catalogs.append(
-                search_only("series", indy_live.SEARCH_CATALOG_ID,
-                            "Indy Anime (ค้นหา)")
-            )
-    moka_catalogs = []
-    if moka_live.ENABLED:
-        moka_catalogs.append(
-            {
-                "type": moka_live.CONTENT_TYPE,
-                "id": moka_live.CATALOG_ID,
-                "name": "Anime-Moka (สดจากเว็บ)",
-                "extra": [
-                    {"name": "genre", "isRequired": False,
-                     "options": ["พากย์ไทย", "ซับไทย"]},
-                    {"name": "search", "isRequired": False},
-                    {"name": "skip", "isRequired": False},
-                ],
-                "extraSupported": ["genre", "search", "skip"],
-            }
-        )
-        for cat_id, cat_name, _wp_id in moka_live.CATEGORIES:
-            moka_catalogs.append(
-                {
-                    "type": moka_live.CONTENT_TYPE,
-                    "id": cat_id,
-                    "name": cat_name,
-                    "extra": [
-                        {"name": "search", "isRequired": False},
-                        {"name": "skip", "isRequired": False},
-                    ],
-                    "extraSupported": ["search", "skip"],
-                }
-            )
-        moka_catalogs.append(
-            search_only(moka_live.CONTENT_TYPE, moka_live.SEARCH_CATALOG_ID,
-                        "Anime-Moka (ค้นหา)")
-        )
-        if MOKA_SEARCH_ALSO_SERIES and moka_live.CONTENT_TYPE != "series":
-            moka_catalogs.append(
-                search_only("series", moka_live.SEARCH_CATALOG_ID,
-                            "Anime-Moka (ค้นหา)")
-            )
-    mdo_catalogs = []
+        merged_search_catalogs.append(search_only(ROW_TYPE, ANIME_SEARCH_ID, "ค้นหา (อนิเมะ/ซีรีส์)"))
+        if SEARCH_ALSO_SERIES and ROW_TYPE != "series":
+            merged_search_catalogs.append(search_only("series", ANIME_SEARCH_ID, "ค้นหา (อนิเมะ/ซีรีส์)"))
+    extra_search_catalogs = []
     if moviedoofree_live.ENABLED:
-        for cid, _path, cname in moviedoofree_live.CATALOG_DEFS:
-            mdo_catalogs.append(
-                {
-                    "type": "movie",
-                    "id": MDO_CAT_PREFIX + cid,
-                    "name": cname,
-                    "extra": [
-                        {"name": "search", "isRequired": False},
-                        {"name": "skip", "isRequired": False},
-                    ],
-                    "extraSupported": ["search", "skip"],
-                }
-            )
-        mdo_catalogs.append(
+        extra_search_catalogs.append(
             search_only("movie", MDO_SEARCH_CATALOG_ID, "DooFree (ค้นหา)")
         )
+    for mod, _prov in WP_PROVIDERS:
+        if mod.ENABLED and mod.HAS_MOVIES:   # movie search only (series search is merged)
+            extra_search_catalogs.append(
+                search_only("movie", mod.SEARCH_CATALOG_ID, f"{mod.NAME} (ค้นหาหนัง)")
+            )
     m3u_search_catalogs = [
         search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),
         search_only("movie", "m3u_movies_search", "Movies VOD (ค้นหา)"),
@@ -1080,7 +1203,7 @@ def build_manifest() -> dict[str, Any]:
         "id": ADDON_ID,
         "version": ADDON_VERSION,
         "name": ADDON_NAME,
-        "description": "ซีรีส์และภาพยนตร์ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
+        "description": "มาใหม่ / พากย์ไทย / ซับไทย สำหรับ Nuvio / Stremio",
         "resources": [
             "catalog",
             {"name": "meta", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX]},
@@ -1089,34 +1212,11 @@ def build_manifest() -> dict[str, Any]:
         "types": list(dict.fromkeys(VALID_TYPES)),
         "idPrefixes": [ID_PREFIX],
         "catalogs": [
-            {
-                "type": "series",
-                "id": "m3u_series_all",
-                "name": "Series VOD (มาใหม่ล่าสุด)",
-                "extra": series_extras,
-            },
-            {
-                "type": "series",
-                "id": "m3u_series_az",
-                "name": "Series VOD (เรียง A-Z / ก-ฮ)",
-                "extra": series_extras,
-            },
-            {
-                "type": "movie",
-                "id": "m3u_movies_all",
-                "name": "Movies VOD (มาใหม่ล่าสุด)",
-                "extra": movie_extras,
-            },
-            {
-                "type": "movie",
-                "id": "m3u_movies_az",
-                "name": "Movies VOD (เรียง A-Z / ก-ฮ)",
-                "extra": movie_extras,
-            },
+            # Home screen: only these 3 rows. Everything after them is search-only.
+            *home_catalogs,
+            *merged_search_catalogs,
             *m3u_search_catalogs,
-            *indy_catalogs,
-            *moka_catalogs,
-            *mdo_catalogs,
+            *extra_search_catalogs,
         ],
     }
 
@@ -1214,25 +1314,34 @@ class AddonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json({"ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats()})
+            self._send_json({
+                "ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats(),
+                "h23": H23.stats(), "wow": WOW.stats(),
+            })
             return
 
         if path.startswith("/poster/"):
             sid = urllib.parse.unquote(path[len("/poster/") :])
             if sid.endswith(".jpg"):
                 sid = sid[:-4]
+            wp_mod, wp = wp_provider_by_id(sid)
             if (
                 is_mdo_id(sid)
+                or wp is not None
                 or sid.startswith(indy_live.ID_PREFIX)
                 or sid.startswith(moka_live.ID_PREFIX)
             ):
                 if is_mdo_id(sid):
                     logo = MDO.poster_source(sid)
+                elif wp is not None:
+                    logo = wp.poster_source(sid) if wp_mod.ENABLED else ""
                 elif sid.startswith(moka_live.ID_PREFIX):
                     logo = MOKA.poster_source(sid)
                 else:
                     logo = INDY.poster_source(sid)
                 orig = fetch_original_poster(logo) if logo else None
+                if orig is not None and query.get("n") == ["1"]:
+                    orig = add_new_badge(sid, *orig)
                 if orig is not None:
                     img_bytes, ctype = orig
                     self.send_response(200)
@@ -1346,6 +1455,31 @@ class AddonHandler(BaseHTTPRequestHandler):
                                 "poster": mdo_poster_url(base_url, m["id"])} for m in live]}
                 )
                 return
+            if (
+                catalog_id in ROW_BY_ID
+                or catalog_id == ANIME_SEARCH_ID
+                or catalog_id in LEGACY_SEARCH_IDS
+            ):
+                wp_cat, row_lang = ROW_BY_ID.get(catalog_id, (None, None))
+                live = merged_anime(search, wp_cat, row_lang, skip)
+                items = []
+                for m in live:
+                    new = m.pop("_new", False)
+                    poster = f"{base_url}/poster/{m['id']}.jpg" + ("?n=1" if new else "")
+                    items.append({**m, "type": media_type, "poster": poster})
+                self._send_json({"metas": items})
+                return
+            wp_mod, wp = wp_provider_by_catalog(catalog_id)
+            if wp is not None:
+                live = (
+                    wp.catalog(search, genre, skip, WP_PAGE_SIZE,
+                               catalog_id=catalog_id, type_hint=media_type)
+                    if wp_mod.ENABLED else []
+                )
+                self._send_json(
+                    {"metas": [{**m, "poster": f"{base_url}/poster/{m['id']}.jpg"} for m in live]}
+                )
+                return
             if catalog_id in indy_live.CATEGORY_BY_CATALOG:
                 live = (
                     INDY.catalog(search, None, skip, PAGE_SIZE,
@@ -1404,6 +1538,7 @@ class AddonHandler(BaseHTTPRequestHandler):
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
                     item_id = item_id[:-5]
+                wp_mod, wp = wp_provider_by_id(item_id)
                 if is_mdo_id(item_id):
                     meta = MDO.meta(item_id) if moviedoofree_live.ENABLED else None
                     if meta is not None:
@@ -1413,6 +1548,8 @@ class AddonHandler(BaseHTTPRequestHandler):
                                       "poster": poster_url, "background": poster_url}}
                         )
                         return
+                elif wp is not None:
+                    meta = wp.meta(item_id, mtype_hint=media_type) if wp_mod.ENABLED else None
                 elif item_id.startswith(indy_live.ID_PREFIX):
                     meta = INDY.meta(item_id) if indy_live.ENABLED else None
                 elif item_id.startswith(moka_live.ID_PREFIX):
@@ -1423,7 +1560,7 @@ class AddonHandler(BaseHTTPRequestHandler):
                     base_url = self._base_url()
                     poster_url = f"{base_url}/poster/{item_id}.jpg"
                     enriched = {**meta, "poster": poster_url, "background": poster_url}
-                    if not item_id.startswith((indy_live.ID_PREFIX, moka_live.ID_PREFIX)):
+                    if not item_id.startswith(LIVE_ID_PREFIXES):
                         td = lookup_tmdb_details(
                             item_id, meta.get("name", ""), meta.get("releaseInfo"),
                             meta.get("type") or media_type,
@@ -1435,7 +1572,7 @@ class AddonHandler(BaseHTTPRequestHandler):
                                 enriched["description"] = td["overview"]
                             if td.get("genres"):
                                 enriched["genres"] = td["genres"]
-                    if item_id.startswith((indy_live.ID_PREFIX, moka_live.ID_PREFIX)):
+                    if item_id.startswith(LIVE_ID_PREFIXES):
                         enriched["type"] = media_type
                     self._send_json({"meta": enriched})
                     return
@@ -1455,6 +1592,11 @@ class AddonHandler(BaseHTTPRequestHandler):
                     if not MDO_ID_RE.search(video_id):
                         video_id += ":1:1"
                     streams = MDO.streams(video_id) if moviedoofree_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
+                wp_mod, wp = wp_provider_by_id(video_id)
+                if wp is not None:
+                    streams = wp.streams(video_id) if wp_mod.ENABLED else []
                     self._send_json({"streams": streams})
                     return
                 if video_id.startswith(indy_live.ID_PREFIX):
