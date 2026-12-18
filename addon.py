@@ -68,7 +68,7 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.15.0"
+ADDON_VERSION = "1.15.1"
 ID_PREFIX = "m3u_"
 # MoviesDooFree live source. Its own catalog ids ("new", "action", ...) are
 # namespaced with this prefix in the manifest so they never clash with others.
@@ -960,13 +960,14 @@ def lookup_extra_poster(
 
 
 # ---------------------------------------------------------------------------
-# Anime (type "anime"): 2 rows, Thai dub / Thai sub, merged from Indy + Moka.
+# Anime (type "anime"): 3 rows, All / Thai dub / Thai sub, merged from Indy + Moka.
 # Series (type "series"): WOW Drama, 123HD and DooFree keep their own
 # per-category rows. Titles that are new / got a new episode get a small NEW badge.
 # ---------------------------------------------------------------------------
-LANG_DUB, LANG_SUB = "พากย์ไทย", "ซับไทย"
+LANG_ALL, LANG_DUB, LANG_SUB = "ทั้งหมด", "พากย์ไทย", "ซับไทย"
 # (catalog id, display name, WordPress category id on Indy/Moka, language)
 ANIME_ROWS = [
+    ("anime_all", LANG_ALL, None, None),
     ("anime_dub", LANG_DUB, 286, LANG_DUB),
     ("anime_sub", LANG_SUB, 287, LANG_SUB),
 ]
