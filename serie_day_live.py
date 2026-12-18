@@ -365,7 +365,15 @@ class SeriesDaysLive(WordPressProvider):
         try:
             response = self._session().post(api_url, headers=headers, json=payload, timeout=20)
             if response.status_code != 200:
-                self.last_error = f"MVSHD play-token HTTP {response.status_code}"
+                srv = response.headers.get("server", "")
+                cf_ray = response.headers.get("cf-ray", "")
+                cf_mit = response.headers.get("cf-mitigated", "")
+                snippet = (response.text or "").strip().replace("\n", " ")[:200]
+                self.last_error = (
+                    f"MVSHD play-token HTTP {response.status_code} "
+                    f"(server={srv}, cf-ray={cf_ray}, cf-mit={cf_mit}): {snippet}"
+                )
+                print("[SERIESDAYS DEBUG]", self.last_error, flush=True)
                 return []
             data = response.json()
         except Exception as exc:
