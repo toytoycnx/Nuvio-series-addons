@@ -1246,7 +1246,7 @@ def build_manifest() -> dict[str, Any]:
         for cid, label, _terms, _kind in mod.CATALOGS:
             series_catalogs.append(
                 {
-                    "type": "series",
+                    "type": _kind,
                     "id": cid,
                     "name": label,
                     "extra": [{"name": "skip", "isRequired": False}],
@@ -1256,11 +1256,15 @@ def build_manifest() -> dict[str, Any]:
         extra_search_catalogs.append(
             search_only("series", mod.SEARCH_CATALOG_ID, f"{mod.NAME} (ค้นหา)")
         )
+        if getattr(mod, "HAS_MOVIES", False):
+            extra_search_catalogs.append(
+                search_only("movie", mod.SEARCH_CATALOG_ID, f"{mod.NAME} (ค้นหา)")
+            )
     if moviedoofree_live.ENABLED:
         for cid, _path, name in moviedoofree_live.CATALOG_DEFS:
             series_catalogs.append(
                 {
-                    "type": "series",
+                    "type": "movie",
                     "id": MDO_CAT_PREFIX + cid,
                     "name": name,
                     "extra": [
@@ -1271,7 +1275,7 @@ def build_manifest() -> dict[str, Any]:
                 }
             )
         extra_search_catalogs.append(
-            search_only("series", MDO_SEARCH_CATALOG_ID, "DooFree (ค้นหา)")
+            search_only("movie", MDO_SEARCH_CATALOG_ID, "DooFree (ค้นหา)")
         )
     m3u_search_catalogs = [
         search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),

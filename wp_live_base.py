@@ -123,18 +123,26 @@ class WordPressProvider:
         return s
 
     def _get(self, url: str, referer: str | None = None) -> str | None:
-        try:
-            r = self._session().get(url, timeout=TIMEOUT,
-                                    headers={"Referer": referer or self.BASE + "/"})
-        except requests.RequestException as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            return None
-        if r.status_code != 200:
+        for attempt in range(2):
+            try:
+                r = self._session().get(url, timeout=TIMEOUT,
+                                        headers={"Referer": referer or self.BASE + "/"})
+            except requests.RequestException as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            if r.status_code in (400, 404):
+                self.last_error = f"HTTP {r.status_code}: {url}"
+                return None
+            if r.status_code == 200:
+                if not r.encoding or r.encoding.lower() == "iso-8859-1":
+                    r.encoding = r.apparent_encoding or "utf-8"
+                return r.text
             self.last_error = f"HTTP {r.status_code}: {url}"
-            return None
-        if not r.encoding or r.encoding.lower() == "iso-8859-1":
-            r.encoding = r.apparent_encoding or "utf-8"
-        return r.text
+            if r.status_code in (403, 429):
+                return None
+            time.sleep(1.0 * (attempt + 1))
+        return None
 
     def _soup(self, url: str, referer: str | None = None):
         body = self._get(url, referer)
@@ -446,19 +454,44 @@ class WordPressProvider:
             return parts[0], int(parts[2])
         return video_id, None
 
+    @staticmethod
+    def _is_ad_url(url: str) -> bool:
+        u = url.lower()
+        return any(tok in u for tok in (
+            "15sec", "30sec", "60sec", "/ad/", "/ads/", "_ad_", "-ad-",
+            "promo", "banner", "sponsor", "1xbet", "ufa", "pgslot", "slot",
+            "casino", "poker", "doubleclick", "googlesyndication", "facebook.com",
+        ))
+
     def _find_media(self, url: str, referer: str | None = None, depth: int = 0):
         body = self._get(url, referer)
         if not body:
             return []
         text = html.unescape(body.replace("\\/", "/"))
-        found = [(m, self._origin(url) + "/") for m in MEDIA_RE.findall(text)]
-        if depth < 1 and MAX_IFRAMES:
-            soup = BeautifulSoup(body, "html.parser")
+        ref_origin = self._origin(url) + "/"
+        found = [(m, ref_origin) for m in MEDIA_RE.findall(text) if not self._is_ad_url(m)]
+        soup = BeautifulSoup(body, "html.parser")
+        for tag in soup.select("video source[src], video[src]"):
+            src = (tag.get("src") or "").strip()
+            if src and not src.startswith(("data:", "blob:")):
+                full_src = urllib.parse.urljoin(url, src)
+                if not self._is_ad_url(full_src):
+                    found.append((full_src, ref_origin))
+        if depth < 2 and MAX_IFRAMES:
             frames = []
             for fr in soup.select("iframe"):
-                src = (fr.get("src") or fr.get("data-src") or fr.get("data-lazy-src") or "").strip()
-                if src and not src.startswith(("about:", "javascript:")):
-                    frames.append(urllib.parse.urljoin(url, src))
+                src = (
+                    fr.get("src")
+                    or fr.get("data-src")
+                    or fr.get("data-lazy-src")
+                    or fr.get("data-litespeed-src")
+                    or ""
+                ).strip()
+                if not src or src.startswith(("about:", "javascript:")):
+                    continue
+                full_src = urllib.parse.urljoin(url, src)
+                if not self._is_ad_url(full_src):
+                    frames.append(full_src)
             for src in frames[:MAX_IFRAMES]:
                 found.extend(self._find_media(src, referer=url, depth=depth + 1))
         unique, seen = [], set()
@@ -466,6 +499,7 @@ class WordPressProvider:
             if media not in seen:
                 seen.add(media)
                 unique.append((media, ref))
+        unique.sort(key=lambda pair: (0 if ".m3u8" in pair[0].lower() else 1))
         return unique
 
     def streams(self, video_id: str) -> list[dict]:
