@@ -1,18 +1,21 @@
 """
-Live catalog for moviesdoofree.com (WordPress REST API, metadata only).
+Live catalog for moviesdoofree.com (WordPress REST API + best-effort stream resolver).
 
 - Standard library only, in-memory TTL cache with stale fallback
 - Catalog / search -> public WordPress REST API (/wp-json/wp/v2/posts)
 - Meta             -> title, poster, excerpt
-- Stream           -> NO stream URL is fetched or stored; the stream entry is an
-                      `externalUrl` that opens the movie's own page on the site
+- Stream           -> attempts best-effort extraction on demand in streams()
+                      (direct media / iframe player with Referer), with
+                      fallback to `externalUrl` opening the movie's own page
 
 Environment variables:
 - MDO_LIVE=1
+- MDO_EXTRACT=1        (0 to disable HTML/iframe extraction and return externalUrl only)
 - MDO_BASE=https://moviesdoofree.com
 - MDO_TYPE=movie
 - MDO_TTL=300          (catalog cache, seconds)
 - MDO_META_TTL=600     (meta cache, seconds)
+- MDO_STREAM_TTL=180   (extracted stream cache, seconds)
 """
 from __future__ import annotations
 
@@ -28,9 +31,11 @@ import urllib.request
 from typing import Any
 
 ENABLED = os.environ.get("MDO_LIVE", "1") not in ("0", "false", "False", "")
+EXTRACT_STREAMS = os.environ.get("MDO_EXTRACT", "1") not in ("0", "false", "False", "")
 BASE = os.environ.get("MDO_BASE", "https://moviesdoofree.com").rstrip("/")
 TTL_CATALOG = int(os.environ.get("MDO_TTL", "300"))
 TTL_META = int(os.environ.get("MDO_META_TTL", "600"))
+TTL_STREAM = int(os.environ.get("MDO_STREAM_TTL", "180"))
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 
 CONTENT_TYPE = os.environ.get("MDO_TYPE", "movie")
@@ -41,6 +46,12 @@ SEARCH_CATALOG_ID = "mdo_movies_search"
 SEARCH_FIELDS = "id,slug,link,title,excerpt,modified_gmt,jetpack_featured_media_url"
 
 RE_TAG = re.compile(r"<[^>]+>")
+RE_IFRAME_SRC = re.compile(r"""<iframe[^>]+src=["']([^"']+)["']""", re.IGNORECASE)
+RE_SOURCE_SRC = re.compile(r"""<(?:video|source)[^>]+src=["']([^"']+)["']""", re.IGNORECASE)
+RE_MEDIA_URL = re.compile(
+    r"""https?://[^\s"'<>\\]+\.(?:m3u8|mp4|mkv|webm)(?:\?[^\s"'<>\\]*)?""",
+    re.IGNORECASE,
+)
 
 
 def clean_text(raw: str) -> str:
@@ -77,8 +88,13 @@ class MoviesDooFreeLive:
         self._last_error: str | None = None
 
     # ---------- HTTP ----------
-    def _get(self, url: str) -> str | None:
-        headers = {"User-Agent": UA}
+    def _get(self, url: str, referer: str | None = None) -> str | None:
+        headers = {
+            "User-Agent": UA,
+            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+        }
+        if referer:
+            headers["Referer"] = referer
         for _attempt in range(2):
             try:
                 req = urllib.request.Request(url, headers=headers)
@@ -94,6 +110,65 @@ class MoviesDooFreeLive:
                 self._last_error = f"{type(e).__name__}: {e}"
             time.sleep(1.5)
         return None
+
+    @staticmethod
+    def _normalize_url(raw_url: str, page_url: str) -> str:
+        cleaned = html.unescape(raw_url.strip().replace("\\/", "/"))
+        if cleaned.startswith("//"):
+            return "https:" + cleaned
+        return urllib.parse.urljoin(page_url, cleaned)
+
+    @staticmethod
+    def _is_direct_media(url: str) -> bool:
+        path = urllib.parse.urlparse(url).path.lower()
+        return path.endswith((".m3u8", ".mp4", ".mkv", ".webm"))
+
+    def _extract_from_html(self, html_body: str, page_url: str, depth: int = 0) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def add_stream(entry: dict[str, Any]) -> None:
+            key = entry.get("url") or entry.get("externalUrl") or ""
+            if not key or key in seen:
+                return
+            seen.add(key)
+            found.append(entry)
+
+        for match in RE_SOURCE_SRC.findall(html_body) + RE_MEDIA_URL.findall(html_body):
+            url = self._normalize_url(match, page_url)
+            if self._is_direct_media(url):
+                add_stream({
+                    "name": "MoviesDooFree",
+                    "title": "Direct Stream",
+                    "url": url,
+                    "behaviorHints": {
+                        "notWebReady": True,
+                        "proxyHeaders": {"request": {"Referer": page_url, "User-Agent": UA}},
+                    },
+                })
+
+        if depth < 1:
+            for raw_src in RE_IFRAME_SRC.findall(html_body):
+                iframe_url = self._normalize_url(raw_src, page_url)
+                if not iframe_url.startswith(("http://", "https://")):
+                    continue
+                if self._is_direct_media(iframe_url):
+                    add_stream({
+                        "name": "MoviesDooFree",
+                        "title": "Player Frame",
+                        "url": iframe_url,
+                        "behaviorHints": {
+                            "notWebReady": True,
+                            "proxyHeaders": {"request": {"Referer": page_url, "User-Agent": UA}},
+                        },
+                    })
+                    continue
+                sub_html = self._get(iframe_url, referer=page_url)
+                if sub_html:
+                    for sub_entry in self._extract_from_html(sub_html, iframe_url, depth=depth + 1):
+                        add_stream(sub_entry)
+
+        return found
 
     # ---------- catalog ----------
     def _remember(self, post: dict[str, Any]) -> dict[str, Any]:
@@ -204,18 +279,33 @@ class MoviesDooFreeLive:
 
     # ---------- stream ----------
     def streams(self, video_id: str) -> list[dict[str, Any]]:
-        """Open the movie's own page; no stream URL is extracted."""
+        """Extract direct/iframe streams on demand; always keep externalUrl fallback."""
         if not video_id.startswith(ID_PREFIX):
             return []
         slug = self._slug_of(video_id)
         info = self._posts.get(slug) or self._load_post(slug)
-        if not info or not info.get("link"):
+        page_url = (info or {}).get("link") or ""
+        if not page_url:
             return []
-        return [{
+
+        fallback = [{
             "name": "MoviesDooFree",
             "title": f"เปิดหน้าเว็บ - {info['name']}",
-            "externalUrl": info["link"],
+            "externalUrl": page_url,
         }]
+        if not EXTRACT_STREAMS:
+            return fallback
+
+        key = ("stream", slug)
+        cached = self._cache.get(key, TTL_STREAM)
+        if cached is not None:
+            return cached or fallback
+
+        page_html = self._get(page_url, referer=BASE + "/")
+        extracted = self._extract_from_html(page_html, page_url) if page_html else []
+        result = extracted + fallback if extracted else fallback
+        self._cache.put(key, result)
+        return result
 
     def poster_source(self, item_id: str) -> str:
         info = self._posts.get(self._slug_of(item_id)) or {}
@@ -226,8 +316,12 @@ class MoviesDooFreeLive:
         return info.get("name", "")
 
     def stats(self) -> dict[str, Any]:
-        return {"mdo_live": ENABLED, "mdo_known_posts": len(self._posts),
-                "mdo_last_error": self._last_error}
+        return {
+            "mdo_live": ENABLED,
+            "mdo_extract": EXTRACT_STREAMS,
+            "mdo_known_posts": len(self._posts),
+            "mdo_last_error": self._last_error,
+        }
 
 
 MDO = MoviesDooFreeLive()
