@@ -35,5 +35,10 @@ services:
       #   value: ซับไทย
       # - key: H23_DEFAULT_LANG
       #   value: พากย์ไทย
+      # - key: MDO_DEFAULT_LANG
+      #   value: พากย์ไทย
+      # --- only if /diag shows a site blocks Render's IP: proxy for the scrapers ---
+      # - key: PROVIDER_PROXY
+      #   value: http://user:pass@host:port
       - key: TMDB_API_KEY
         sync: false   # ใส่ค่าเองในหน้า Render (ไม่ต้องเก็บในเรโป)

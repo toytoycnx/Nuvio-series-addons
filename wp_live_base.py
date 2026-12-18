@@ -116,6 +116,9 @@ class WordPressProvider:
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8",
             })
+            proxy = os.environ.get("PROVIDER_PROXY", "").strip()
+            if proxy:
+                s.proxies.update({"http": proxy, "https": proxy})
             self._local.session = s
         return s
 

@@ -31,6 +31,8 @@ try:
 except ImportError:  # badge is skipped if Pillow is missing
     Image = None
 
+from bs4 import BeautifulSoup
+
 import indy_live
 from indy_live import INDY
 import moka_live
@@ -66,7 +68,7 @@ TMDB_CACHE_PATH = os.environ.get(
 
 ADDON_ID = "com.nuvio.series.vod.m3u"
 ADDON_NAME = "Series & Movies VOD (M3U)"
-ADDON_VERSION = "1.13.0"
+ADDON_VERSION = "1.14.0"
 ID_PREFIX = "m3u_"
 # MoviesDooFree live source. Its own catalog ids ("new", "action", ...) are
 # namespaced with this prefix in the manifest so they never clash with others.
@@ -1018,6 +1020,24 @@ def _fetch_scraped(mod: Any, prov: Any, search: str | None, lang: str | None,
     return out
 
 
+MDO_DEFAULT_LANG = os.environ.get("MDO_DEFAULT_LANG", "").strip()
+
+
+def _fetch_mdo(search: str | None, lang: str | None, sub_skip: int, per: int) -> list[dict[str, Any]]:
+    metas = MDO.catalog(search, None, sub_skip, per, catalog_id="new")
+    try:
+        recent = {m["id"] for m in MDO.catalog(None, None, 0, WP_NEW_COUNT, catalog_id="new")}
+    except Exception:
+        recent = set()
+    out = []
+    for m in metas:
+        if lang and (indy_live.lang_of(m["name"]) or MDO_DEFAULT_LANG) != lang:
+            continue
+        m["_new"] = m["id"] in recent
+        out.append(m)
+    return out
+
+
 def merged_anime(search: str | None, wp_category: int | None, lang: str | None,
                  skip: int) -> list[dict[str, Any]]:
     """One list built from all live sources, round-robin (each is newest first)."""
@@ -1029,6 +1049,8 @@ def merged_anime(search: str | None, wp_category: int | None, lang: str | None,
     for mod, prov in WP_PROVIDERS:
         if mod.ENABLED:
             jobs.append(lambda ps, n, mod=mod, prov=prov: _fetch_scraped(mod, prov, search, lang, ps, n))
+    if moviedoofree_live.ENABLED:
+        jobs.append(lambda ps, n: _fetch_mdo(search, lang, ps, n))
     if not jobs:
         return []
     per = max(1, PAGE_SIZE // len(jobs))
@@ -1109,6 +1131,60 @@ def add_new_badge(sid: str, data: bytes, ctype: str) -> tuple[bytes, str]:
         _BADGE_CACHE.clear()
     _BADGE_CACHE[sid] = result
     return result
+
+
+def run_diag() -> dict[str, Any]:
+    """Live self-test of every scraped source: what the server really sees."""
+
+    def wp_report(mod: Any, prov: Any) -> dict[str, Any]:
+        r: dict[str, Any] = {"base": mod.BASE, "enabled": mod.ENABLED}
+        try:
+            resp = prov._session().get(mod.BASE + "/", timeout=15,
+                                       headers={"Referer": mod.BASE + "/"})
+            head = resp.text[:3000].lower()
+            r.update(
+                status=resp.status_code, bytes=len(resp.content),
+                server=resp.headers.get("server", ""),
+                blocked=(resp.status_code in (401, 403, 429, 503)
+                         or "just a moment" in head or "cf-chl" in head
+                         or "attention required" in head),
+            )
+            cards = prov._extract_cards(BeautifulSoup(resp.text, "html.parser"))
+            r["cards_on_home"] = len(cards)
+            r["sample_titles"] = [c["name"] for c in cards[:5]]
+            if cards:
+                item_id = prov.make_id(cards[0]["url"])
+                prov.items[item_id] = {**cards[0], "id": item_id, "type": "series"}
+                meta = prov.meta(item_id, "series") or {}
+                eps = meta.get("videos") or []
+                r["first_title_episodes"] = len(eps)
+                r["first_title_streams"] = len(prov.streams(eps[0]["id"] if eps else item_id))
+        except Exception as exc:
+            r["error"] = f"{type(exc).__name__}: {exc}"
+        r["last_error"] = prov.last_error
+        return r
+
+    def mdo_report() -> dict[str, Any]:
+        r: dict[str, Any] = {"base": moviedoofree_live.BASE, "enabled": moviedoofree_live.ENABLED}
+        try:
+            items = MDO.catalog(None, None, 0, 10, catalog_id="new")
+            r["new_items"] = len(items)
+            r["sample_titles"] = [m["name"] for m in items[:5]]
+            if items:
+                r["first_title_streams"] = len(MDO.streams(items[0]["id"] + ":1:1"))
+        except Exception as exc:
+            r["error"] = f"{type(exc).__name__}: {exc}"
+        r["last_error"] = MDO.stats().get("mdo_last_error")
+        return r
+
+    jobs = {f"{mod.NAME}": (lambda m=mod, p=prov: wp_report(m, p)) for mod, prov in WP_PROVIDERS}
+    jobs["DooFree"] = mdo_report
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = {name: pool.submit(fn) for name, fn in jobs.items()}
+        report = {name: f.result() for name, f in futures.items()}
+    report["Indy"] = INDY.stats()
+    report["Moka"] = MOKA.stats()
+    return report
 
 
 STORE = PlaylistStore()
@@ -1313,6 +1389,10 @@ class AddonHandler(BaseHTTPRequestHandler):
             self._send_json(build_manifest())
             return
 
+        if path == "/diag":
+            self._send_json(run_diag())
+            return
+
         if path == "/health":
             self._send_json({
                 "ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats(),
@@ -1465,8 +1545,13 @@ class AddonHandler(BaseHTTPRequestHandler):
                 items = []
                 for m in live:
                     new = m.pop("_new", False)
-                    poster = f"{base_url}/poster/{m['id']}.jpg" + ("?n=1" if new else "")
-                    items.append({**m, "type": media_type, "poster": poster})
+                    flag = "?n=1" if new else ""
+                    if is_mdo_id(m["id"]):
+                        items.append({**m, "type": "movie",
+                                      "poster": mdo_poster_url(base_url, m["id"]) + flag})
+                    else:
+                        items.append({**m, "type": media_type,
+                                      "poster": f"{base_url}/poster/{m['id']}.jpg" + flag})
                 self._send_json({"metas": items})
                 return
             wp_mod, wp = wp_provider_by_catalog(catalog_id)

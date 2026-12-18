@@ -118,6 +118,9 @@ class MoviesDooFreeLive:
             "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8",
             "Referer": REFERER,
         })
+        _proxy = os.environ.get("PROVIDER_PROXY", "").strip()
+        if _proxy:
+            self._sess.proxies.update({"http": _proxy, "https": _proxy})
         self._last_error: str | None = None
 
     def _get(self, url: str, timeout: int = TIMEOUT) -> requests.Response | None:
