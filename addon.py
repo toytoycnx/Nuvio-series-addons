@@ -28,6 +28,8 @@ import moka_live
 from moka_live import MOKA
 import moviedoofree_live
 from moviedoofree_live import MDO
+import xtream_live
+from xtream_live import XTREAM
 
 PLAYLIST_URL = os.environ.get(
     "M3U_URL",
@@ -81,7 +83,7 @@ def mdo_poster_url(base_url: str, item_id: str) -> str:
     # MDO ids contain the (decoded, often Thai) slug, so they must be quoted
     return f"{base_url}/poster/{urllib.parse.quote(item_id, safe='')}.jpg"
 # Content types this addon answers to. "anime" is what the Indy catalog uses.
-VALID_TYPES = ("series", "movie", "anime", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE)
+VALID_TYPES = ("series", "movie", "anime", "tv", indy_live.CONTENT_TYPE, moka_live.CONTENT_TYPE)
 # Also expose a search-only Indy/Moka catalog under "series" (some clients only
 # search movie/series). Set INDY_SEARCH_ALSO_SERIES=0 once anime search works.
 SEARCH_ALSO_SERIES = os.environ.get("INDY_SEARCH_ALSO_SERIES", "1") not in ("0", "false", "False", "")
@@ -1072,6 +1074,26 @@ def build_manifest() -> dict[str, Any]:
         mdo_catalogs.append(
             search_only("movie", MDO_SEARCH_CATALOG_ID, "DooFree (ค้นหา)")
         )
+    xtream_catalogs = []
+    if xtream_live.ENABLED:
+        xtream_catalogs.append(
+            {
+                "type": xtream_live.CONTENT_TYPE,
+                "id": xtream_live.CATALOG_ID,
+                "name": "IPTV (ช่องสด)",
+                "extra": [
+                    {"name": "genre", "isRequired": False,
+                     "options": XTREAM.genre_options()},
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False},
+                ],
+                "extraSupported": ["genre", "search", "skip"],
+            }
+        )
+        xtream_catalogs.append(
+            search_only(xtream_live.CONTENT_TYPE, xtream_live.SEARCH_CATALOG_ID,
+                        "IPTV (ค้นหา)")
+        )
     m3u_search_catalogs = [
         search_only("series", "m3u_series_search", "Series VOD (ค้นหา)"),
         search_only("movie", "m3u_movies_search", "Movies VOD (ค้นหา)"),
@@ -1083,11 +1105,11 @@ def build_manifest() -> dict[str, Any]:
         "description": "ซีรีส์และภาพยนตร์ VOD จาก M3U Playlist สำหรับ Nuvio / Stremio",
         "resources": [
             "catalog",
-            {"name": "meta", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX]},
-            {"name": "stream", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX]},
+            {"name": "meta", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX, xtream_live.ID_PREFIX]},
+            {"name": "stream", "types": list(VALID_TYPES), "idPrefixes": [ID_PREFIX, xtream_live.ID_PREFIX]},
         ],
         "types": list(dict.fromkeys(VALID_TYPES)),
-        "idPrefixes": [ID_PREFIX],
+        "idPrefixes": [ID_PREFIX, xtream_live.ID_PREFIX],
         "catalogs": [
             {
                 "type": "series",
@@ -1117,6 +1139,7 @@ def build_manifest() -> dict[str, Any]:
             *indy_catalogs,
             *moka_catalogs,
             *mdo_catalogs,
+            *xtream_catalogs,
         ],
     }
 
@@ -1214,7 +1237,7 @@ class AddonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            self._send_json({"ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats()})
+            self._send_json({"ok": True, **STORE.stats(), **INDY.stats(), **MOKA.stats(), **MDO.stats(), **XTREAM.stats()})
             return
 
         if path.startswith("/poster/"):
@@ -1335,6 +1358,14 @@ class AddonHandler(BaseHTTPRequestHandler):
                 skip = 0
 
             base_url = self._base_url()
+            if catalog_id in (xtream_live.CATALOG_ID, xtream_live.SEARCH_CATALOG_ID):
+                live = (
+                    XTREAM.catalog(search, genre, skip, PAGE_SIZE)
+                    if xtream_live.ENABLED else []
+                )
+                # logos come straight from the provider, no poster proxy needed
+                self._send_json({"metas": live})
+                return
             mdo_key = mdo_catalog_key(catalog_id)
             if mdo_key is not None:
                 live = (
@@ -1404,7 +1435,12 @@ class AddonHandler(BaseHTTPRequestHandler):
                 item_id = urllib.parse.unquote(parts[2])
                 if item_id.endswith(".json"):
                     item_id = item_id[:-5]
-                if is_mdo_id(item_id):
+                if item_id.startswith(xtream_live.ID_PREFIX):
+                    meta = XTREAM.meta(item_id) if xtream_live.ENABLED else None
+                    if meta is not None:
+                        self._send_json({"meta": meta})
+                        return
+                elif is_mdo_id(item_id):
                     meta = MDO.meta(item_id) if moviedoofree_live.ENABLED else None
                     if meta is not None:
                         poster_url = mdo_poster_url(self._base_url(), item_id)
@@ -1450,6 +1486,10 @@ class AddonHandler(BaseHTTPRequestHandler):
                 video_id = urllib.parse.unquote(parts[2])
                 if video_id.endswith(".json"):
                     video_id = video_id[:-5]
+                if video_id.startswith(xtream_live.ID_PREFIX):
+                    streams = XTREAM.streams(video_id) if xtream_live.ENABLED else []
+                    self._send_json({"streams": streams})
+                    return
                 if is_mdo_id(video_id):
                     # movies are requested by bare item id; MDO expects "<id>:1:1"
                     if not MDO_ID_RE.search(video_id):
