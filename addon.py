@@ -1133,6 +1133,8 @@ def run_diag() -> dict[str, Any]:
         try:
             resp = prov._session().get(mod.BASE + "/", timeout=15,
                                        headers={"Referer": mod.BASE + "/"})
+            if not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "latin-1", "latin1"):
+                resp.encoding = "utf-8"
             head = resp.text[:3000].lower()
             r.update(
                 status=resp.status_code, bytes=len(resp.content),
@@ -1147,10 +1149,41 @@ def run_diag() -> dict[str, Any]:
             if cards:
                 item_id = prov.make_id(cards[0]["url"])
                 prov.items[item_id] = {**cards[0], "id": item_id, "type": "series"}
+                r["first_url"] = cards[0]["url"]
                 meta = prov.meta(item_id, "series") or {}
                 eps = meta.get("videos") or []
                 r["first_title_episodes"] = len(eps)
-                r["first_title_streams"] = len(prov.streams(eps[0]["id"] if eps else item_id))
+                ep_vid = eps[0]["id"] if eps else item_id
+                streams = prov.streams(ep_vid)
+                r["first_title_streams"] = len(streams)
+                if mod.NAME == "SeriesDays" and hasattr(prov, "_load_sday_eps"):
+                    sday_eps = prov._load_sday_eps(item_id, cards[0]["url"]) or {}
+                    first_ep = next(iter(sday_eps.values()), {})
+                    r["debug_sources"] = first_ep.get("sources", [])[:5]
+                elif mod.NAME == "WOW Drama" and hasattr(prov, "_load_miru"):
+                    miru = prov._load_miru(item_id, cards[0]["url"]) or {}
+                    first_ep = next(iter((miru.get("episodes") or {}).values()), {})
+                    r["debug_miru"] = {
+                        "has_nonce": bool(miru.get("nonce")),
+                        "ajax_url": miru.get("ajax_url"),
+                        "servers": miru.get("servers"),
+                        "ep1_embed": first_ep.get("embed"),
+                        "ep1_id": first_ep.get("ep_id"),
+                    }
+                    if not first_ep.get("embed") and first_ep.get("ep_id") and miru.get("servers"):
+                        srv_idx = miru["servers"][0][0]
+                        r["debug_miru"]["ep1_iframe"] = prov._fetch_miru_iframe(
+                            miru["ajax_url"], miru["nonce"], first_ep["ep_id"], srv_idx, cards[0]["url"]
+                        )
+                elif mod.NAME == "123HD":
+                    try:
+                        r_chk = prov._session().get(cards[0]["url"], timeout=10, allow_redirects=False)
+                        r["debug_redirect"] = {
+                            "status": r_chk.status_code,
+                            "location": r_chk.headers.get("Location"),
+                        }
+                    except Exception as red_exc:
+                        r["debug_redirect"] = str(red_exc)
         except Exception as exc:
             r["error"] = f"{type(exc).__name__}: {exc}"
         r["last_error"] = prov.last_error
