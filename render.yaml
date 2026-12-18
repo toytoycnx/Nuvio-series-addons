@@ -25,11 +25,13 @@ services:
         value: "1"
       - key: MOKA_TTL          # seconds to cache the catalog (new series show up within this time)
         value: "300"
-      # --- 3 home rows: NEW badge rules ---
+      # --- NEW badge rules ---
       - key: NEW_DAYS         # Indy/Moka: updated within N days -> NEW badge
         value: "3"
-      - key: WP_NEW_COUNT     # 123HD/WOW: first N titles of the home page -> NEW badge
+      - key: WP_NEW_COUNT     # 123HD/WOW/DooFree: first N titles of the newest list -> NEW badge
         value: "20"
+      # - key: BADGE_SCALE    # NEW badge size (fraction of cover width, default 0.07; old was 0.13)
+      #   value: "0.07"
       # --- optional: if a whole site is Thai-dub or Thai-sub, set it here ---
       # - key: WOW_DEFAULT_LANG
       #   value: ซับไทย
