@@ -1,1 +1,3 @@
-# Uses Python 3 Standard Library only (no external packages required)
+# Required by moviedoofree_live.py (HTML scraping)
+requests
+beautifulsoup4
