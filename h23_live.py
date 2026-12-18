@@ -216,11 +216,7 @@ class H23Live(WordPressProvider):
                     "name": f"{self.NAME}\n{label} ({quality})",
                     "title": title,
                     "url": media_url,
-                    "behaviorHints": {
-                        "notWebReady": True,
-                        "bingeGroup": f"{self.ID_PREFIX}{label}-{quality}",
-                        "proxyHeaders": {"request": {"Referer": referer, "User-Agent": UA}},
-                    },
+                    "behaviorHints": self._stream_hints(referer, f"{self.ID_PREFIX}{label}-{quality}"),
                 }
             )
         if result:

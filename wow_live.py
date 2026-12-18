@@ -322,11 +322,7 @@ class WowDramaLive(WordPressProvider):
                         "name": f"{self.NAME}\n{server_label} ({quality})",
                         "title": f"{info['name']} - {ep_entry['title']}",
                         "url": media_url,
-                        "behaviorHints": {
-                            "notWebReady": True,
-                            "bingeGroup": f"{self.ID_PREFIX}{server_label}-{quality}",
-                            "proxyHeaders": {"request": {"Referer": referer, "User-Agent": UA}},
-                        },
+                        "behaviorHints": self._stream_hints(referer, f"{self.ID_PREFIX}{server_label}-{quality}"),
                     }
                 )
 

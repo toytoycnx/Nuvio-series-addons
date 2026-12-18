@@ -464,7 +464,24 @@ class WordPressProvider:
             "casino", "poker", "doubleclick", "googlesyndication", "facebook.com",
         ))
 
+    def _stream_hints(self, referer: str, binge_group: str) -> dict:
+        origin = self._origin(referer) if referer.startswith("http") else self.BASE
+        return {
+            "notWebReady": True,
+            "bingeGroup": binge_group,
+            "proxyHeaders": {
+                "request": {
+                    "Referer": referer,
+                    "Origin": origin,
+                    "User-Agent": UA,
+                }
+            },
+        }
+
     def _find_media(self, url: str, referer: str | None = None, depth: int = 0):
+        if MEDIA_RE.search(url) and not self._is_ad_url(url):
+            ref = referer or (self._origin(url) + "/")
+            return [(url, ref)]
         body = self._get(url, referer)
         if not body:
             return []
@@ -482,7 +499,7 @@ class WordPressProvider:
                 full_src = urllib.parse.urljoin(url, src)
                 if not self._is_ad_url(full_src):
                     found.append((full_src, ref_origin))
-        if depth < 2 and MAX_IFRAMES:
+        if depth < 3 and MAX_IFRAMES:
             frames = []
             for fr in soup.select("iframe"):
                 src = (
@@ -536,11 +553,7 @@ class WordPressProvider:
                 "name": f"{self.NAME}\n{quality}",
                 "title": title,
                 "url": url,
-                "behaviorHints": {
-                    "notWebReady": True,
-                    "bingeGroup": f"{self.ID_PREFIX}{quality}",
-                    "proxyHeaders": {"request": {"Referer": referer, "User-Agent": UA}},
-                },
+                "behaviorHints": self._stream_hints(referer, f"{self.ID_PREFIX}{quality}"),
             })
         if result:
             self.cache.put(key, result)
