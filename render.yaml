@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: nuvio-vod-addon
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python addon.py
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: M3U_URL
+        value: https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Series_VOD_CLEAN.m3u
+      - key: MOVIES_M3U_URL
+        value: https://raw.githubusercontent.com/toytoycnx/M3U-playlist/refs/heads/main/Movies_VOD_fixed.m3u
+      - key: REFRESH_INTERVAL
+        value: "3600"
+      - key: TMDB_API_KEY
+        sync: false   # ใส่ค่าเองในหน้า Render (ไม่ต้องเก็บในเรโป)
